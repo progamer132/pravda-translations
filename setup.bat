@@ -1,10 +1,10 @@
 @echo off
-title Bro2HA Translator - setup
+title Pravda Translations - setup
 cd /d "%~dp0"
 echo ==========================================================
-echo   Bro2HA Translator - one-time setup
+echo   Pravda Translations - one-time setup
 echo   1) installs the Python packages from requirements.txt
-echo   2) creates a Desktop shortcut with the app icon
+echo   2) creates Pravda Translations.lnk (if EXE is built)
 echo ==========================================================
 echo.
 python -m pip install -r requirements.txt
@@ -16,7 +16,9 @@ if errorlevel 1 (
     exit /b 1
 )
 echo.
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0create_shortcut.ps1"
+if exist "%~dp0dist\Pravda Translations\Pravda Translations.exe" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0create_pravda_shortcut.ps1"
+)
 echo.
-echo Setup finished. Open "Bro2HA Translator" from your Desktop.
+echo Setup finished. Run "Pravda Translations" from your Desktop or run.bat.
 pause

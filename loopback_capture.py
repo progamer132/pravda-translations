@@ -1,15 +1,23 @@
 """
-loopback_capture.py - High-Performance Windows WASAPI Loopback Audio Capture
-Strictly listens to desktop/Discord audio output without touching microphones.
+loopback_capture.py - Windows WASAPI Loopback & Microphone Capture
+Delegates streaming resampling and single-pass Silero VAD segmentation to audio_pipeline.py.
 """
 
-import time
+import logging
 import threading
 import numpy as np
-import scipy.signal
 import pyaudiowpatch as pyaudio
 
-TARGET_SAMPLE_RATE = 16000  # Faster-Whisper required sample rate
+from pipeline_sync import SentenceIdCounter
+from audio_pipeline import (
+    TARGET_SAMPLE_RATE,
+    StreamingResampler,
+    SpeechSegmenter,
+    decode_interleaved_pcm,
+)
+
+logger = logging.getLogger(__name__)
+
 
 def get_wasapi_loopback_devices():
     """
@@ -23,14 +31,14 @@ def get_wasapi_loopback_devices():
         try:
             default_dev = p.get_default_wasapi_loopback()
         except Exception as e:
-            print(f"[WASAPI] Warning: default loopback query failed: {e}")
+            logger.warning("Default WASAPI loopback query failed: %s", e)
 
         for dev in p.get_loopback_device_info_generator():
             devices.append({
                 "index": dev["index"],
                 "name": dev["name"],
                 "defaultSampleRate": int(dev["defaultSampleRate"]),
-                "maxInputChannels": int(dev["maxInputChannels"])
+                "maxInputChannels": int(dev["maxInputChannels"]),
             })
     finally:
         p.terminate()
@@ -39,7 +47,7 @@ def get_wasapi_loopback_devices():
 
 
 def get_default_input_device():
-    """Returns the default microphone in the same dict shape as the loopback devices."""
+    """Returns the default microphone in the same dict shape as loopback devices."""
     p = pyaudio.PyAudio()
     try:
         info = p.get_default_input_device_info()
@@ -53,159 +61,172 @@ def get_default_input_device():
     }
 
 
+def get_input_devices():
+    """Returns all usable microphone/input devices (excluding WASAPI loopback devices)."""
+    devices = []
+    default_idx = None
+    seen_names = set()
+    p = pyaudio.PyAudio()
+    try:
+        try:
+            default_idx = p.get_default_input_device_info().get("index")
+        except Exception:
+            default_idx = None
+
+        count = p.get_device_count()
+        for i in range(count):
+            try:
+                info = p.get_device_info_by_index(i)
+            except Exception:
+                continue
+            if int(info.get("maxInputChannels", 0)) <= 0:
+                continue
+            if info.get("isLoopbackDevice", False):
+                continue
+            name = str(info.get("name", "")).strip()
+            if not name or "[Loopback]" in name:
+                continue
+            # Prefer default device first; deduplicate identical names across host APIs.
+            is_default = (info["index"] == default_idx)
+            if name in seen_names and not is_default:
+                continue
+            seen_names.add(name)
+            devices.append({
+                "index": info["index"],
+                "name": name,
+                "defaultSampleRate": int(info["defaultSampleRate"]),
+                "maxInputChannels": int(info["maxInputChannels"]),
+                "is_default": is_default,
+            })
+    finally:
+        p.terminate()
+
+    devices.sort(key=lambda d: (0 if d.get("is_default") else 1, d["name"].lower()))
+    return devices
+
+
 class WASAPILoopbackCapture(threading.Thread):
-    def __init__(self, device_info, audio_queue, status_callback=None, level_callback=None,
-                 silence_pause: float = 0.6):
+    def __init__(
+        self,
+        device_info,
+        audio_queue,
+        status_callback=None,
+        level_callback=None,
+        silence_pause: float = 0.5,
+        music_mode: bool = False,
+        id_counter: SentenceIdCounter = None,
+        audio_activity_callback=None,
+        vad_activity_callback=None,
+        error_callback=None,
+    ):
         super().__init__(daemon=True)
         self.device_info = device_info
         self.audio_queue = audio_queue
         self.status_callback = status_callback
         self.level_callback = level_callback
+        self.audio_activity_callback = audio_activity_callback
+        self.error_callback = error_callback
         self.running = False
-        
-        # Audio device parameters
+        self._id_counter = id_counter or SentenceIdCounter()
+        self._logged_nonzero = False
+
         self.dev_index = self.device_info["index"]
         self.native_rate = int(self.device_info["defaultSampleRate"])
-        self.channels = int(self.device_info["maxInputChannels"])
+        self.channels = max(1, int(self.device_info["maxInputChannels"]))
         self.chunk_frames = 1024
-        
-        # Rolling sentence buffer & VAD parameters
-        self.sentence_id = 1
-        self.silence_threshold = 0.007      # Energy threshold for speech detection
-        self.silence_pause = float(silence_pause)  # Silence that finalizes a sentence
-        self.max_sentence_duration = 9.5    # Safety cap (9-10s) before forcing sentence commit
-        self.min_sentence_duration = 0.4    # Discard clicks/noise shorter than 400ms
-        self.draft_interval = 0.85          # Interval (0.8-1.0s) between live in-place drafts
-        self.min_draft_duration = 0.6       # Minimum speech accumulated before first draft
 
-    def _push_audio(self, item):
-        """
-        Pushes audio packet (sentence_id, audio_buffer, is_final) to audio_queue.
-        Drops stale non-final drafts if queue is congested, but NEVER drops is_final commits.
-        """
-        if self.audio_queue.qsize() > 2:
-            try:
-                temp = []
-                while not self.audio_queue.empty():
-                    queued = self.audio_queue.get_nowait()
-                    if queued is None or (isinstance(queued, tuple) and len(queued) >= 3 and queued[2]):
-                        temp.append(queued)
-                    else:
-                        self.audio_queue.task_done()
-                for q_item in temp:
-                    self.audio_queue.put_nowait(q_item)
-            except Exception:
-                pass
-        self.audio_queue.put(item)
+        self.resampler = StreamingResampler(self.native_rate, TARGET_SAMPLE_RATE)
+        self.segmenter = SpeechSegmenter(
+            emit_callback=self._emit_packet,
+            id_counter=self._id_counter,
+            silence_pause=silence_pause,
+            music_mode=music_mode,
+            vad_activity_callback=vad_activity_callback,
+        )
+
+    @property
+    def sentence_id(self) -> int:
+        return self.segmenter.sentence_id
+
+    @sentence_id.setter
+    def sentence_id(self, value: int) -> None:
+        self.segmenter.sentence_id = int(value)
+
+    def _next_sentence_id(self) -> int:
+        return self.segmenter._next_sentence_id()
+
+    def set_silence_pause(self, seconds: float) -> None:
+        self.segmenter.set_silence_pause(seconds)
+
+    def _get_silence_pause(self) -> float:
+        return self.segmenter.get_silence_pause()
+
+    def set_music_mode(self, enabled: bool) -> None:
+        self.segmenter.set_music_mode(enabled)
+
+    def _emit_packet(self, sid: int, audio_buffer: np.ndarray, is_final: bool) -> None:
+        if hasattr(self.audio_queue, "put_packet"):
+            self.audio_queue.put_packet(sid, audio_buffer, bool(is_final))
+        else:
+            self.audio_queue.put((sid, audio_buffer, bool(is_final)))
 
     def run(self):
         self.running = True
         p = pyaudio.PyAudio()
         stream = None
-        
+
         if self.status_callback:
             self.status_callback(f"Listening: {self.device_info['name']}")
 
         try:
-            # Always open with the device's native sample rate and native channel count
             stream = p.open(
                 format=pyaudio.paInt16,
                 channels=self.channels,
                 rate=self.native_rate,
                 input=True,
                 input_device_index=self.dev_index,
-                frames_per_buffer=self.chunk_frames
+                frames_per_buffer=self.chunk_frames,
             )
-            
-            sentence_chunks = []
-            is_speaking = False
-            silence_start = None
-            last_draft_time = 0.0
-            
+
             while self.running:
                 try:
                     raw_data = stream.read(self.chunk_frames, exception_on_overflow=False)
                 except Exception:
                     continue
-                    
+
                 if not raw_data:
                     continue
-                    
-                # 1. Convert int16 bytes to numpy array
-                audio_np = np.frombuffer(raw_data, dtype=np.int16)
-                
-                # Reshape for multi-channel
-                if self.channels > 1:
-                    audio_np = audio_np.reshape(-1, self.channels)
-                    # Downmix to mono float32 in [-1.0, 1.0]
-                    mono = np.mean(audio_np, axis=1, dtype=np.float32) / 32768.0
-                else:
-                    mono = audio_np.astype(np.float32) / 32768.0
 
-                # 2. Resample from native rate to 16,000 Hz for Whisper
-                if self.native_rate != TARGET_SAMPLE_RATE:
-                    target_length = int(len(mono) * TARGET_SAMPLE_RATE / self.native_rate)
-                    chunk_16k = scipy.signal.resample(mono, target_length).astype(np.float32)
-                else:
-                    chunk_16k = mono
+                mono = decode_interleaved_pcm(raw_data, channels=self.channels, dtype=np.int16)
+                chunk_16k = self.resampler.process(mono)
+                if len(chunk_16k) == 0:
+                    continue
 
-                # 3. Energy-based VAD
-                rms = np.sqrt(np.mean(chunk_16k ** 2))
+                rms = float(np.sqrt(np.mean(chunk_16k ** 2)))
+                if rms > 0.0005:
+                    if not self._logged_nonzero:
+                        self._logged_nonzero = True
+                        logger.info("Receiving non-zero audio from %s (rms=%.4f)", self.device_info["name"], rms)
+                    if self.audio_activity_callback:
+                        try:
+                            self.audio_activity_callback()
+                        except Exception:
+                            pass
                 if self.level_callback:
                     try:
-                        self.level_callback(float(rms))
+                        self.level_callback(rms)
                     except Exception:
                         pass
-                now = time.time()
-                
-                if rms > self.silence_threshold:
-                    if not is_speaking:
-                        is_speaking = True
-                        silence_start = None
-                        if not sentence_chunks:
-                            last_draft_time = now
-                    else:
-                        silence_start = None
-                        
-                    sentence_chunks.append(chunk_16k)
-                    current_samples = sum(len(c) for c in sentence_chunks)
-                    current_dur = current_samples / TARGET_SAMPLE_RATE
-                    
-                    # 1. Safety cap: reached 9-10s non-stop monologue
-                    if current_dur >= self.max_sentence_duration:
-                        audio_buffer = np.concatenate(sentence_chunks)
-                        self._push_audio((self.sentence_id, audio_buffer, True))
-                        self.sentence_id += 1
-                        sentence_chunks = []
-                        is_speaking = False
-                        silence_start = None
-                        last_draft_time = 0.0
-                    # 2. Live in-place draft: every 0.8-1.0s, after at least 0.6s audio
-                    elif current_dur >= self.min_draft_duration and (now - last_draft_time) >= self.draft_interval:
-                        audio_buffer = np.concatenate(sentence_chunks)
-                        self._push_audio((self.sentence_id, audio_buffer, False))
-                        last_draft_time = now
-                else:
-                    if is_speaking:
-                        sentence_chunks.append(chunk_16k)
-                        if silence_start is None:
-                            silence_start = now
-                        elif now - silence_start >= self.silence_pause:
-                            # Natural pause detected (0.75-0.85s): finalize sentence
-                            total_samples = sum(len(c) for c in sentence_chunks)
-                            total_dur = total_samples / TARGET_SAMPLE_RATE
-                            if total_dur >= self.min_sentence_duration:
-                                audio_buffer = np.concatenate(sentence_chunks)
-                                self._push_audio((self.sentence_id, audio_buffer, True))
-                                self.sentence_id += 1
-                                
-                            is_speaking = False
-                            silence_start = None
-                            sentence_chunks = []
-                            last_draft_time = 0.0
+
+                self.segmenter.push_audio(chunk_16k)
 
         except Exception as e:
-            print(f"[WASAPI] Stream error: {e}")
+            logger.exception("WASAPI stream error: %s", e)
+            if self.error_callback:
+                try:
+                    self.error_callback(f"Audio error: {e}")
+                except Exception:
+                    pass
             if self.status_callback:
                 self.status_callback(f"Error: {e}")
         finally:

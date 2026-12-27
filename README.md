@@ -1,31 +1,54 @@
 <div align="center">
 
-<img src="icon.png" alt="Bro2HA Translator Logo" width="128" height="128" />
+<img src="assets/Pravda Translations.png" alt="Pravda Translations Logo" width="128" height="128" />
 
-# Bro2HA Translator
+# Pravda Translations
 
 ### Real-Time In-Game & Desktop Speech Translation for Windows
 
-[![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6?style=flat-square&logo=windows&logoColor=white)](https://github.com)
+> **Platform Notice:** This version is **Windows 10 / 11 (64-bit) only** and **does NOT work on macOS** (it relies on Windows WASAPI loopback, ProcTap, SAPI 5 TTS, and CUDA/Windows APIs).
+
+[![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20(No%20macOS)-0078D6?style=flat-square&logo=windows&logoColor=white)](https://github.com/progamer132/pravda-translations)
 [![Python: 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![STT: Faster--Whisper](https://img.shields.io/badge/STT-faster--whisper%20(CUDA%20%2F%20CPU)-76B900?style=flat-square&logo=nvidia&logoColor=white)](https://github.com/SYSTRAN/faster-whisper)
-[![UI: PyQt6](https://img.shields.io/badge/GUI-PyQt6%20%26%20Cupertino%20Vibrancy-41CD52?style=flat-square&logo=qt&logoColor=white)](https://riverbankcomputing.com/software/pyqt/)
-[![TTS: Windows SAPI 5](https://img.shields.io/badge/TTS-Offline%20Windows%20SAPI5-grey?style=flat-square)](https://github.com)
+[![UI: PyQt6](https://img.shields.io/badge/GUI-PyQt6%20Pravda%20UI-E5533D?style=flat-square&logo=qt&logoColor=white)](https://riverbankcomputing.com/software/pyqt/)
+[![TTS: Windows SAPI 5](https://img.shields.io/badge/TTS-Offline%20Windows%20SAPI5-grey?style=flat-square)](https://github.com/progamer132/pravda-translations)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
-*Translate what your foreign teammates are saying in Discord or games in real time — with zero background noise pollution, live bilingual transcriptions, and gamer-ready overlay pass-through.*
+*Formerly **Bro2HA Translator** — redesigned with a matte Pravda UI, stronger stability, and more accurate live translations.*
 
-[Features](#-key-features) • [Architecture](#-how-it-works) • [Quick Setup](#-quick-setup-1-click) • [Manual Installation](#-manual-installation) • [Controls & Hotkeys](#-controls--hotkeys) • [Translation Engines](#-translation-engines) • [Settings Deep Dive](#-configuration--settings) • [Troubleshooting](#-troubleshooting--faq)
+[Installer Download](#-windows-installer-recommended) • [What's New](#-whats-new-bro2ha--pravda-translations) • [Features](#-key-features) • [Quick Setup (Source)](#-quick-setup-1-click) • [Controls & Hotkeys](#-controls--hotkeys) • [Translation Engines](#-translation-engines) • [Troubleshooting](#-troubleshooting--faq)
 
 ---
 
 </div>
 
-## 💡 What is Bro2HA Translator?
+## 📦 Windows Installer (Recommended)
 
-**Bro2HA Translator** is a lightweight, low-latency live captioning and speech translation application built for Windows. It is designed specifically for gamers, streamers, and remote teams who play or communicate with non-English speakers (Russian, Ukrainian, Filipino/Tagalog, Spanish, French, German, Polish, Japanese, Chinese, and more).
+Download **`Pravda-Translations-Setup.exe`** and **`README.txt`** from the latest **[GitHub Release](https://github.com/progamer132/pravda-translations/releases/latest)**.
 
-Unlike standard speech-to-text tools that capture your entire desktop output (and get confused by background gunfire, explosions, footsteps, and Spotify music), Bro2HA Translator features **per-application WASAPI loopback capture**. It isolates and listens **strictly to the sound of one target application** (e.g. Discord, Telegram, a browser, or an in-game voice process) while completely ignoring all other audio on your system.
+1. Double-click **`Pravda-Translations-Setup.exe`**.
+   - If Windows shows a blue **"Windows protected your PC"** screen (SmartScreen), click **More info** → **Run anyway**.
+2. Click **Next** → **Install** (no admin prompt required — installs per-user under `%LOCALAPPDATA%\Programs\Pravda Translations`).
+3. Launch **Pravda Translations** from the Desktop shortcut. The very first launch downloads the Whisper voice engine once and walks you through every button with a built-in guided tour.
+
+> **Compatibility:** Windows 10 / 11 (64-bit) only. **macOS is not supported.**
+
+---
+
+## 🆕 What's New (Bro2HA → Pravda Translations)
+
+- **New Pravda UI & UX:** Matte charcoal (`#161616`), ivory (`#F4F1EA`), and vermilion (`#E5533D`) default theme, animated startup splash screen, landscape 4-tab Settings dialog with crisp custom checkmarks, minimal top bar (`Pin` · `—` · `□` · `×`), microphone picker inside the source panel, hover `"Click to copy"` cells with top-right `"Copied"` toast, lower-left history slider with `Infinite` mode, pure-Qt 8-edge resizing, drag-to-top/left/right edge snapping with tear-off restore and double-click maximize, and a 7-step interactive first-launch tutorial (with **Replay Tutorial** in Settings).
+- **Stability Fixes:** Thread-safe monotonic `sentence_id` counter and audio packet queue, off-GUI-thread worker restarts, debounced settings saves, rotating `pravda.log` + `crash.log` diagnostics, frozen `%APPDATA%\Pravda Translations\` settings storage with automatic legacy migration, pure-Qt resizing replacing unstable `nativeEvent` hooks, and a trimmed Windows installer (`2.31 GB` → `1.10 GB` dist, `532.6 MB` setup `.exe`).
+- **More Accurate Translations & Audio Pipeline:** Single-pass Silero VAD ONNX with `~400 ms` pre-roll buffer, stateful streaming resampling, multi-PID deduplication and soft-clipped mixing, Music/Media rolling mode, rolling conversation `context_assist` for Whisper & LLM translators, DeepSeek and optional offline CTranslate2 (NLLB-200) backends, relaxed callout filtering, and EN/RU/UK standalone subtitle-credit filtering.
+
+---
+
+## 💡 What is Pravda Translations?
+
+**Pravda Translations** is a lightweight, low-latency live captioning and speech translation application built for Windows. It is designed specifically for gamers, streamers, and remote teams who play or communicate with non-English speakers (Russian, Ukrainian, Filipino/Tagalog, Spanish, French, German, Polish, Japanese, Chinese, and more).
+
+Unlike standard speech-to-text tools that capture your entire desktop output (and get confused by background gunfire, explosions, footsteps, and Spotify music), Pravda Translations features **per-application WASAPI loopback capture**. It isolates and listens **strictly to the sound of one target application** (e.g. Discord, Telegram, a browser, or an in-game voice process) while completely ignoring all other audio on your system.
 
 ---
 
@@ -121,7 +144,7 @@ The repository includes automated setup scripts that configure Python dependenci
 2. Download or clone this repository and extract it to a folder of your choice.
 3. Double-click **`setup.bat`**.
    - It will install all required Python packages from `requirements.txt`.
-   - It will execute `create_shortcut.ps1` to generate a **Bro2HA Translator** shortcut directly on your Windows Desktop (linked to `pythonw.exe` with the custom app icon).
+   - It will execute `create_pravda_shortcut.ps1` to generate a **Pravda Translations** shortcut directly on your Windows Desktop (linked to `pythonw.exe` with the custom app icon).
 4. Launch the application from your Desktop shortcut!
    - On the first start, `faster-whisper` will automatically download the Whisper model (~1.6 GB for `large-v3-turbo` on GPU, or ~0.5 GB for `small` on CPU) from Hugging Face into your local cache.
 
@@ -133,8 +156,8 @@ If you prefer installing dependencies manually inside a command prompt or virtua
 
 ```powershell
 # 1. Clone repository
-git clone https://github.com/your-username/Bro2HA-Translator.git
-cd Bro2HA-Translator
+git clone https://github.com/progamer132/pravda-translations.git
+cd pravda-translations
 
 # 2. Install dependencies
 python -m pip install --upgrade pip
@@ -233,7 +256,7 @@ Settings are stored in `settings.json` in the root folder. You can configure the
 ## 📁 Repository Structure
 
 ```
-Bro2HA-Translator/
+Pravda-Translations/
 │
 ├── app.py                  # PyQt6 GUI: main window, navigation rail, custom styling, app state
 ├── ui_components.py        # Custom UI widgets: level meter, app row, hotkey editor, settings modal
@@ -248,10 +271,10 @@ Bro2HA-Translator/
 ├── requirements.txt        # Python dependency manifest
 ├── setup.bat               # 1-click installer: installs requirements & creates desktop shortcut
 ├── run.bat                 # Direct startup batch file
-├── create_shortcut.bat     # Helper batch file to trigger create_shortcut.ps1
-├── create_shortcut.ps1     # PowerShell script creating Desktop shortcut with pythonw.exe & icon.ico
+├── create_shortcut.bat     # Helper batch file to trigger create_pravda_shortcut.ps1
+├── create_pravda_shortcut.ps1     # PowerShell script creating Desktop shortcut with pythonw.exe & icon.ico
 ├── icon.ico                # Multi-resolution Windows executable icon
-├── icon.png                # High-resolution application logo
+├── assets/Pravda Translations.png                # High-resolution application logo
 └── settings.json           # Active application configuration state
 ```
 
@@ -260,7 +283,7 @@ Bro2HA-Translator/
 ## 🔧 Troubleshooting & FAQ
 
 ### 1. "CUDA is not found / using CPU instead"
-- Bro2HA Translator includes `cuda_setup.py`, which automatically searches for and registers `nvidia-cublas-cu12` and `nvidia-cudnn-cu12` installed by pip into Windows DLL paths.
+- Pravda Translations includes `cuda_setup.py`, which automatically searches for and registers `nvidia-cublas-cu12` and `nvidia-cudnn-cu12` installed by pip into Windows DLL paths.
 - Ensure your NVIDIA drivers are up to date from [nvidia.com/drivers](https://www.nvidia.com/Download/index.aspx).
 - If your GPU has less than 4GB of VRAM, switch the Whisper model in Settings from `large-v3-turbo` to `small` or `base`.
 
@@ -269,11 +292,11 @@ Bro2HA-Translator/
 - Play a short sound in the target app (e.g. click a sound test in Discord or play a video in your browser), then click **Refresh** in the source picker.
 
 ### 3. "How do I add more TTS voices?"
-- Bro2HA Translator uses native Windows SAPI voices so it works 100% offline without network lag.
+- Pravda Translations uses native Windows SAPI voices so it works 100% offline without network lag.
 - To install additional foreign language voices (e.g. Ukrainian, Filipino, Spanish, Japanese):
   1. Open Windows **Settings** ➔ **Time & Language** ➔ **Speech**.
   2. Click **Add voices** and select your desired language.
-  3. Restart Bro2HA Translator; the new voice will automatically appear in Settings under Text-to-Speech.
+  3. Restart Pravda Translations; the new voice will automatically appear in Settings under Text-to-Speech.
 
 ### 4. "Clicks don't register on my game while the translator is open"
 - Press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>L</kbd> to toggle **Click-Through Mode**.

@@ -1,5 +1,5 @@
 """
-app.py - Bro2HA Translator: live speech translation for one application or the whole PC.
+app.py - Pravda Translations: live speech translation for one application or the whole PC.
 
 Layout
   Header : brand, status, language pair, device badge, level meter, pin / settings / window controls
@@ -14,33 +14,83 @@ Pipeline (unchanged in principle)
 import cuda_setup  # noqa: F401  (must be imported before ctranslate2 / faster-whisper)
 
 import os
+import re
 import sys
-import queue
+import time
+import logging
 import ctypes
+import threading
 
 import keyboard
 import ctranslate2
 
-from PyQt6.QtCore import Qt, pyqtSignal, QObject, QTimer, QSize, QRectF
-from PyQt6.QtGui import QColor, QPainter, QPen, QPainterPath, QFont, QBrush, QRadialGradient
+from PyQt6.QtCore import Qt, pyqtSignal, QObject, QTimer, QSize, QRect, QRectF, QEvent, QPropertyAnimation, QEasingCurve
+from PyQt6.QtGui import QColor, QPainter, QPen, QPainterPath, QFont, QBrush, QRadialGradient, QMovie, QIcon
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QFrame, QHBoxLayout, QVBoxLayout, QLabel, QPushButton,
-    QComboBox, QScrollArea, QStackedWidget, QLineEdit, QSizeGrip,
+    QComboBox, QScrollArea, QStackedWidget, QLineEdit, QSlider, QGraphicsOpacityEffect,
 )
 
-from config import load_settings, save_settings, BASE_DIR
+from log_setup import setup_logging, install_crash_logger
+from pipeline_sync import SentenceIdCounter, AudioPacketQueue
+from config import load_settings, save_settings, APP_DIR, BUNDLE_DIR, DATA_DIR
 from ui_components import (
-    DragArea, LevelMeter, AppRow, SettingsDialog, make_font, IconButton, LogoButton,
+    DragArea, LevelMeter, AppRow, SettingsDialog, TutorialOverlay,
+    snap_target_geometry, make_font, IconButton, LogoButton,
 )
-from loopback_capture import get_wasapi_loopback_devices, get_default_input_device, WASAPILoopbackCapture
+from loopback_capture import (
+    get_wasapi_loopback_devices, get_default_input_device, get_input_devices, WASAPILoopbackCapture,
+)
 from app_audio_capture import get_active_audio_apps, ProcessLoopbackCapture
 from transcriber import TranscriberWorker
 from translators import make_translator
 import tts
 
+logger = logging.getLogger(__name__)
+
 GWL_EXSTYLE = -20
 WS_EX_TRANSPARENT = 0x00000020
 WS_EX_LAYERED = 0x00080000
+RESIZE_BORDER_PX = 8
+
+
+def hit_test_edges(x: float, y: float, width: float, height: float, border: int = RESIZE_BORDER_PX) -> Qt.Edge:
+    """
+    Pure border hit-test returning a Qt.Edge bitmask for all 4 edges and 4 corners.
+    Returns Qt.Edge(0) when (x, y) is inside the window interior.
+    """
+    edges = Qt.Edge(0)
+    if width <= 0 or height <= 0:
+        return edges
+    left = 0 <= x < border
+    right = (width - border) <= x <= width
+    top = 0 <= y < border
+    bottom = (height - border) <= y <= height
+    if left:
+        edges |= Qt.Edge.LeftEdge
+    elif right:
+        edges |= Qt.Edge.RightEdge
+    if top:
+        edges |= Qt.Edge.TopEdge
+    elif bottom:
+        edges |= Qt.Edge.BottomEdge
+    return edges
+
+
+def _cursor_for_edges(edges: Qt.Edge):
+    left = bool(edges & Qt.Edge.LeftEdge)
+    right = bool(edges & Qt.Edge.RightEdge)
+    top = bool(edges & Qt.Edge.TopEdge)
+    bottom = bool(edges & Qt.Edge.BottomEdge)
+    if (top and left) or (bottom and right):
+        return Qt.CursorShape.SizeFDiagCursor
+    if (top and right) or (bottom and left):
+        return Qt.CursorShape.SizeBDiagCursor
+    if left or right:
+        return Qt.CursorShape.SizeHorCursor
+    if top or bottom:
+        return Qt.CursorShape.SizeVerCursor
+    return None
 
 SRC_LANGUAGES = [
     ("Auto-detect", "auto"), ("Russian", "ru"), ("Ukrainian", "uk"), ("English", "en"),
@@ -59,6 +109,64 @@ LANG_NAMES = {code: name for name, code in SRC_LANGUAGES + TGT_LANGUAGES}
 
 # Error messages from capture threads that mean "go back to the source picker"
 CAPTURE_ERROR_PREFIXES = ("Failed", "proc-tap not available", "No apps", "Error")
+
+# Display-only standalone subtitle/caption credit filter (EN / RU / UK).
+_SUBTITLE_EDGE_TRIM = " \t\r\n\"'“”‘’«»()[]{}—–-.,:;!?*•·"
+_SUBTITLE_CREDIT_PATTERNS = [
+    # Explicit hallucination signatures / credit community
+    re.compile(r"dimatorzok", re.IGNORECASE),
+    re.compile(r"\bamara\.org\b", re.IGNORECASE),
+    # English standalone credit attributions
+    re.compile(
+        r"^(?:english\s+|russian\s+|ukrainian\s+|official\s+|auto[- ]generated\s+)?subtitl(?:es?|ing|ed)\s+by\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^subtitles?\s+(?:made|created|adjusted|provided|edited|translated|synced|synchronized|prepared|added|timed|produced)\s+by\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"^(?:closed\s+)?caption(?:s|ed)\s+by\b", re.IGNORECASE),
+    re.compile(r"^translated\s+by\s+\S+(?:\s+\S+){0,6}$", re.IGNORECASE),
+    # Russian standalone credit attributions
+    re.compile(
+        r"^субтитры\s+(?:сделал[аио]?|делал[аио]?|созда(?:вал[аио]?|л[аио]?)|подогнал[аио]?|добавил[аио]?|подготовил[аио]?|предоставил[аио]?|перев[её]л[аио]?|оформил[аио]?|редактировал[аио]?)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"^редактор\s+субтитров\b", re.IGNORECASE),
+    re.compile(r"^корректор\s+[а-яёіїєґa-z.\s-]{1,60}$", re.IGNORECASE),
+    re.compile(r"^перевод\s+субтитров\b", re.IGNORECASE),
+    # Ukrainian standalone credit attributions
+    re.compile(
+        r"^субтитри\s+(?:зробив|зробила|робив|створив|створила|створював|підготував|підготувала|додав|додала|переклав|переклала|надав|надала|підігнав|підігнала|від)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"^редактор\s+субтитрів\b", re.IGNORECASE),
+    re.compile(r"^переклад\s+субтитрів\b", re.IGNORECASE),
+    re.compile(r"^субтитри\s*:", re.IGNORECASE),
+]
+
+
+def is_subtitle_credit_text(text: str) -> bool:
+    """
+    Returns True when text is a standalone subtitle/caption credit hallucination
+    (English, Russian, or Ukrainian) that should be hidden in the UI display only.
+    Leaves real speech mentioning subtitles (e.g. 'Can you turn on subtitles?') visible.
+    """
+    if not text:
+        return False
+    cleaned = text.strip(_SUBTITLE_EDGE_TRIM)
+    if not cleaned:
+        return False
+    lines = [ln.strip(_SUBTITLE_EDGE_TRIM) for ln in cleaned.splitlines() if ln.strip(_SUBTITLE_EDGE_TRIM)]
+    if not lines:
+        return False
+    for pat in _SUBTITLE_CREDIT_PATTERNS:
+        if pat.search(cleaned):
+            return True
+    # Check each individual line if multi-line output consists purely of credits
+    if len(lines) > 1 and all(any(pat.search(ln) for pat in _SUBTITLE_CREDIT_PATTERNS) for ln in lines):
+        return True
+    return False
 
 
 # ---------------------------------------------------------------- style
@@ -88,6 +196,7 @@ def build_stylesheet(s: dict) -> str:
     QLabel#status[state="error"] {{ color: #FF6B63; }}
     QLabel#badgeGpu {{ color: #34D399; background: rgba(52,211,153,0.12); border-radius: 8px; padding: 2px 8px; font-size: {tiny}px; font-weight: 650; }}
     QLabel#badgeCpu {{ color: #FBBF24; background: rgba(251,191,36,0.12); border-radius: 8px; padding: 2px 8px; font-size: {tiny}px; font-weight: 650; }}
+    QLabel#lockBadge {{ color: {accent}; background: rgba(96,165,250,0.16); border: 1px solid {accent}; border-radius: 9px; padding: 2px 9px; font-size: {tiny}px; font-weight: 650; }}
     QLabel#pill {{ color: {muted}; background: rgba(255,255,255,0.06); border-radius: 9px; padding: 2px 9px; font-size: {tiny}px; }}
 
     QFrame#body {{ background: {card}; border: 1px solid {border}; border-radius: 16px; }}
@@ -107,9 +216,9 @@ def build_stylesheet(s: dict) -> str:
     }}
     QPushButton#ghost:hover {{ border-color: {accent}; color: {accent}; }}
     QPushButton#primary {{
-        background: {accent}; color: {bg}; border-radius: 15px; padding: 9px 18px; font-weight: 650;
+        background: {accent}; color: {text}; border-radius: 6px; padding: 8px 16px; font-weight: 650;
     }}
-    QPushButton#primary:hover {{ background: {text}; }}
+    QPushButton#primary:hover {{ background: {"#C8402A" if accent.upper() == "#E5533D" else text}; color: #FFFFFF; }}
     QPushButton#danger {{
         background: rgba(255,95,87,0.14); color: #FF6B63; border: 1px solid rgba(255,95,87,0.35);
         border-radius: 15px; padding: 5px 13px; font-weight: 600;
@@ -190,15 +299,27 @@ def build_stylesheet(s: dict) -> str:
     QCheckBox::indicator {{ width: 16px; height: 16px; border-radius: 5px; border: 1px solid {border}; background: rgba(255,255,255,0.05); }}
     QCheckBox::indicator:checked {{ background: {accent}; border-color: {accent}; }}
     QDialog {{ background: {card}; }}
-    QFrame#rail {{ background: rgba(255,255,255,0.025); border: 1px solid {border}; border-radius: 20px; }}
-    QLabel#logo {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #3B82F6, stop:1 #8B5CF6); color: #FFFFFF; border-radius: 12px; font-size: 17px; font-weight: 700; }}
-    QPushButton#railBtn {{ background: transparent; border: 1px solid transparent; border-radius: 12px; color: {muted}; font-size: 16px; min-width: 40px; max-width: 40px; min-height: 40px; max-height: 40px; padding: 0px; }}
+    QFrame#rail {{ background: {card}; border: 1px solid {border}; border-radius: 12px; }}
+    QLabel#logo {{ background: {accent}; color: #FFFFFF; border-radius: 8px; font-size: 17px; font-weight: 700; }}
+    QPushButton#railBtn {{ background: transparent; border: 1px solid transparent; border-radius: 8px; color: {muted}; font-size: 16px; min-width: 40px; max-width: 40px; min-height: 40px; max-height: 40px; padding: 0px; }}
     QPushButton#railBtn:hover {{ background: rgba(255,255,255,0.06); color: {text}; }}
-    QPushButton#railBtn:checked {{ background: rgba(255,255,255,0.10); color: {text}; border: 1px solid rgba(255,255,255,0.14); }}
-    QFrame#body {{ background: rgba(255,255,255,0.02); border: 1px solid {border}; border-radius: 20px; }}
-    QFrame#row {{ background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.07); border-radius: 14px; }}
-    QFrame#appRow {{ border-radius: 14px; }}
-    QPushButton#iconBtn {{ border-radius: 12px; }}
+    QPushButton#railBtn:checked {{ background: rgba(255,255,255,0.10); color: {text}; border: 1px solid {border}; }}
+    QFrame#body {{ background: {card}; border: 1px solid {border}; border-radius: 12px; }}
+    QFrame#row {{ background: rgba(255,255,255,0.025); border: 1px solid {border}; border-radius: 8px; }}
+    QFrame#copyCell {{ background: transparent; border: 1px solid transparent; border-radius: 6px; }}
+    QFrame#copyCell[hovered="true"] {{ background: rgba(255,255,255,0.03); border: 1px solid {border}; }}
+    QFrame#copyCell[copied="true"] {{ border: 1px solid {accent}; background: rgba(229,83,61,0.12); }}
+    QLabel#copyHintBadge {{
+        background: #242424; color: {muted}; border: 1px solid {border};
+        border-radius: 4px; padding: 2px 7px; font-size: 10px; font-weight: 600; letter-spacing: 0.4px;
+    }}
+    QFrame#toastPill {{
+        background: {card}; border: 1px solid {accent}; border-radius: 6px;
+    }}
+    QLabel#toastCheck {{ color: {accent}; font-size: 12px; font-weight: 700; }}
+    QLabel#toastText {{ color: {text}; font-size: 12px; font-weight: 600; letter-spacing: 0.4px; }}
+    QFrame#appRow {{ border-radius: 8px; }}
+    QPushButton#iconBtn {{ border-radius: 8px; }}
     """
 
 
@@ -212,23 +333,203 @@ class AppBridge(QObject):
     """Thread-safe signals: worker threads emit, the GUI thread receives."""
     orig_signal = pyqtSignal(int, str, bool)
     trans_signal = pyqtSignal(int, str, bool)
+    trans_error_signal = pyqtSignal(str)
     status_signal = pyqtSignal(str)
     level_signal = pyqtSignal(float)
     device_signal = pyqtSignal(str)
     toggle_lock_signal = pyqtSignal()
     action_signal = pyqtSignal(str)
+    restart_done_signal = pyqtSignal(int, object)
+    pipe_pulse_signal = pyqtSignal(str)
+    pipe_error_signal = pyqtSignal(str, str)
 
 
 # ---------------------------------------------------------------- transcript
 
+class ToastPill(QFrame):
+    """Non-blocking matte Pravda toast anchored near the top-right corner of the app window."""
+
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.setObjectName("toastPill")
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(12, 6, 12, 6)
+        lay.setSpacing(6)
+        self._check = QLabel("✓", self)
+        self._check.setObjectName("toastCheck")
+        self._lbl = QLabel("Copied", self)
+        self._lbl.setObjectName("toastText")
+        lay.addWidget(self._check)
+        lay.addWidget(self._lbl)
+
+        self._effect = QGraphicsOpacityEffect(self)
+        self._effect.setOpacity(0.0)
+        self.setGraphicsEffect(self._effect)
+
+        self._hold_timer = QTimer(self)
+        self._hold_timer.setSingleShot(True)
+        self._hold_timer.timeout.connect(self._fade_out)
+
+        self._anim = QPropertyAnimation(self._effect, b"opacity", self)
+        self._anim.setDuration(280)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.finished.connect(self._on_anim_done)
+        self.hide()
+
+    def show_message(self, text: str = "Copied", hold_ms: int = 1050, show_check: bool = True):
+        self._hold_timer.stop()
+        self._anim.stop()
+        self._check.setVisible(show_check)
+        self._lbl.setText(text)
+        self.adjustSize()
+        self.reposition()
+        self._effect.setOpacity(1.0)
+        self.show()
+        self.raise_()
+        self._hold_timer.start(hold_ms)
+
+    def reposition(self):
+        par = self.parentWidget()
+        if par is None:
+            return
+        header = getattr(par, "header", None)
+        top_y = (header.geometry().bottom() + 8) if header is not None else 68
+        x = max(12, par.width() - self.width() - 20)
+        self.move(x, top_y)
+
+    def _fade_out(self):
+        self._anim.stop()
+        self._anim.setStartValue(float(self._effect.opacity()))
+        self._anim.setEndValue(0.0)
+        self._anim.start()
+
+    def _on_anim_done(self):
+        if self._effect.opacity() <= 0.01:
+            self.hide()
+
+
+class CopyableCell(QFrame):
+    """One side (original or translation) of a transcript row with hover 'Click to copy' badge."""
+
+    clicked = pyqtSignal()
+
+    def __init__(self, label: QLabel, parent=None):
+        super().__init__(parent)
+        self.label = label
+        self.label.setParent(self)
+        self._press_pos = None
+        self._hovered = False
+        self.setObjectName("copyCell")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(8, 6, 8, 6)
+        lay.setSpacing(0)
+        lay.addWidget(self.label, 1)
+
+        self.hint_badge = QLabel("Click to copy", self)
+        self.hint_badge.setObjectName("copyHintBadge")
+        self.hint_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.hint_badge.adjustSize()
+        self.hint_badge.hide()
+
+        self.label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.label.installEventFilter(self)
+
+    def _has_copyable_text(self) -> bool:
+        txt = (self.label.text() or "").strip()
+        return bool(txt and txt != "…")
+
+    def _position_badge(self):
+        self.hint_badge.adjustSize()
+        x = max(4, self.width() - self.hint_badge.width() - 6)
+        y = max(4, self.height() - self.hint_badge.height() - 4)
+        self.hint_badge.move(x, y)
+
+    def _set_hovered(self, hovered: bool):
+        show = bool(hovered) and self._has_copyable_text()
+        if self._hovered != show:
+            self._hovered = show
+            self.setProperty("hovered", show)
+            self.style().unpolish(self)
+            self.style().polish(self)
+        if show:
+            self._position_badge()
+            self.hint_badge.show()
+            self.hint_badge.raise_()
+        else:
+            self.hint_badge.hide()
+
+    def flash_copied(self):
+        self.setProperty("copied", True)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        QTimer.singleShot(520, self._clear_copied)
+
+    def _clear_copied(self):
+        try:
+            self.setProperty("copied", False)
+            self.style().unpolish(self)
+            self.style().polish(self)
+        except RuntimeError:
+            pass
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.hint_badge.isVisible():
+            self._position_badge()
+
+    def enterEvent(self, event):
+        self._set_hovered(True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._set_hovered(False)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._press_pos = event.position().toPoint()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._press_pos is not None:
+            delta = (event.position().toPoint() - self._press_pos).manhattanLength()
+            self._press_pos = None
+            if delta < 6 and self._has_copyable_text():
+                self.clicked.emit()
+        super().mouseReleaseEvent(event)
+
+    def eventFilter(self, obj, event):
+        if obj is self.label:
+            et = event.type()
+            if et == QEvent.Type.Enter:
+                self._set_hovered(True)
+            elif et == QEvent.Type.Leave:
+                # Only hide if pointer actually left the outer cell too.
+                if not self.rect().contains(self.mapFromGlobal(self.cursor().pos())):
+                    self._set_hovered(False)
+            elif et == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                self._press_pos = self.label.mapTo(self, event.position().toPoint())
+            elif et == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+                if self._press_pos is not None:
+                    cur = self.label.mapTo(self, event.position().toPoint())
+                    delta = (cur - self._press_pos).manhattanLength()
+                    self._press_pos = None
+                    if delta < 6 and not self.label.hasSelectedText() and self._has_copyable_text():
+                        self.clicked.emit()
+        return super().eventFilter(obj, event)
+
+
 class TranscriptView(QWidget):
     """
-    Bilingual transcript: one row per sentence, original on the left, translation on the right,
-    with a speaker button on finished translations. Old sentences are removed once more than
-    `limit` rows exist (rolling window). The view follows new text while the user is at the bottom.
+    Bilingual transcript: one row per sentence, original on the left, translation on the right.
+    Hovering either side shows a subtle 'Click to copy' pill; clicking copies that side's text.
     """
 
-    speak_requested = pyqtSignal(str)
+    row_copied = pyqtSignal(str)
 
     def __init__(self, limit: int, parent=None):
         super().__init__(parent)
@@ -285,36 +586,52 @@ class TranscriptView(QWidget):
         widget = QFrame(self.host)
         widget.setObjectName("row")
         layout = QHBoxLayout(widget)
-        layout.setContentsMargins(14, 10, 12, 10)
-        layout.setSpacing(14)
+        layout.setContentsMargins(6, 4, 6, 4)
+        layout.setSpacing(8)
 
         orig = self._make_label("orig")
         trans = self._make_label("trans")
         trans.setText("…")
         trans.setProperty("placeholder", True)
 
+        orig_cell = CopyableCell(orig, widget)
+        trans_cell = CopyableCell(trans, widget)
+
         sep = QFrame(widget)
         sep.setObjectName("divider")
         sep.setFixedWidth(1)
 
-        speak = QPushButton("🔊", widget)
-        speak.setObjectName("iconBtn")
-        speak.setToolTip("Read this translation aloud")
-        speak.setCursor(Qt.CursorShape.PointingHandCursor)
-        speak.hide()
-
-        layout.addWidget(orig, 1)
+        layout.addWidget(orig_cell, 1)
         layout.addWidget(sep)
-        layout.addWidget(trans, 1)
-        layout.addWidget(speak, 0, Qt.AlignmentFlag.AlignTop)
+        layout.addWidget(trans_cell, 1)
 
         # insert before the trailing stretch
         self.host_layout.insertWidget(self.host_layout.count() - 1, widget)
-        row = {"widget": widget, "orig": orig, "trans": trans, "speak": speak,
-               "orig_final": False, "trans_final": False, "orig_text": "", "trans_text": ""}
-        speak.clicked.connect(lambda _=False, r=row: self.speak_requested.emit(r["trans_text"]))
+        row = {
+            "widget": widget,
+            "orig": orig,
+            "trans": trans,
+            "orig_cell": orig_cell,
+            "trans_cell": trans_cell,
+            "orig_final": False,
+            "trans_final": False,
+            "orig_text": "",
+            "trans_text": "",
+        }
+        orig_cell.clicked.connect(lambda r=row: self._copy_cell(r, "orig"))
+        trans_cell.clicked.connect(lambda r=row: self._copy_cell(r, "trans"))
         self.rows[sid] = row
         return row
+
+    def _copy_cell(self, row: dict, kind: str):
+        key = "orig_text" if kind == "orig" else "trans_text"
+        text = (row.get(key) or "").strip()
+        if not text or text == "…":
+            return
+        QApplication.clipboard().setText(text)
+        cell_key = "orig_cell" if kind == "orig" else "trans_cell"
+        row[cell_key].flash_copied()
+        self.row_copied.emit(text)
 
     @staticmethod
     def _set_text(label: QLabel, text: str, draft: bool, placeholder: bool = False):
@@ -348,7 +665,6 @@ class TranscriptView(QWidget):
             row["trans_text"] = text
             self._set_text(row["trans"], text, draft=not is_final)
             row["trans_final"] = is_final
-            row["speak"].setVisible(is_final)
 
         self._trim()
 
@@ -360,10 +676,17 @@ class TranscriptView(QWidget):
         if self.limit <= 0:
             return
         while len(self.rows) > self.limit:
-            sid = next(iter(self.rows))
-            if not self.rows[sid]["orig_final"]:
-                break  # never delete the sentence that is still being spoken
-            self._remove_row(sid)
+            # Prefer removing the oldest finalized sentence first so the active line stays visible.
+            evict_sid = next((sid for sid, r in self.rows.items() if r["orig_final"]), None)
+            if evict_sid is None:
+                # Never let abandoned unfinalized drafts block trimming indefinitely:
+                # evict an older unfinalized draft (or the oldest row once past limit + 2).
+                oldest_sid = next(iter(self.rows))
+                if oldest_sid < self.max_sid or len(self.rows) > self.limit + 2:
+                    evict_sid = oldest_sid
+                else:
+                    break
+            self._remove_row(evict_sid)
 
     def _remove_row(self, sid: int):
         row = self.rows.pop(sid)
@@ -391,8 +714,9 @@ class TranscriptView(QWidget):
 
 # ---------------------------------------------------------------- main window
 
-class Bro2HAWindow(QWidget):
+class PravdaWindow(QWidget):
     RESIZE_MIN = QSize(760, 440)
+    INFINITE_SLIDER_VAL = 101
 
     def __init__(self):
         super().__init__()
@@ -402,31 +726,48 @@ class Bro2HAWindow(QWidget):
         self.transcriber_thread = None
         self.active_source = None
         self.device_label = "CPU"
-        self.audio_queue = queue.Queue(maxsize=40)
+        self.sentence_counter = SentenceIdCounter()
+        self.audio_queue = AudioPacketQueue(max_finals=40)
         self.capture_is_mic = False
+        self._normal_geometry = None
+        self._snap_state = None  # None | "max" | "left" | "right"
+        self._hidden_sids = {}   # insertion-ordered bounded set (max 500)
+        self.tutorial = None
+        self._selected_mic_device = None
+        self._restart_lock = threading.Lock()
+        self._restart_gen = 0
+        self._restart_thread = None
         self.speaker = tts.Speaker()
         self._hotkey_handles = []
         self._hotkey_error = ""
         self._sync_speaker()
+
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(350)
+        self._save_timer.timeout.connect(lambda: save_settings(self.settings))
 
         self.bridge = AppBridge()
 
         self.setObjectName("root")
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setWindowTitle("Bro2HA Translator")
+        self.setWindowTitle("Pravda Translations")
         self.setMinimumSize(self.RESIZE_MIN)
         self.resize(int(self.settings.get("window_width", 1120)), int(self.settings.get("window_height", 640)))
 
         self._build_ui()
-        self.transcript.speak_requested.connect(self._speak_now)
-        self.bridge.orig_signal.connect(lambda s, t, f: self.transcript.upsert("orig", s, t, f))
+        self.toast = ToastPill(self)
+        self.transcript.row_copied.connect(lambda _t: self.toast.show_message("Copied"))
+        self.bridge.orig_signal.connect(self._on_orig)
         self.bridge.trans_signal.connect(self._on_trans)
+        self.bridge.trans_error_signal.connect(self._on_trans_error)
         self.bridge.status_signal.connect(self._on_status)
         self.bridge.level_signal.connect(self.level_meter.set_level)
         self.bridge.device_signal.connect(self._set_device)
         self.bridge.toggle_lock_signal.connect(self._toggle_click_through)
         self.bridge.action_signal.connect(self._on_action)
+        self.bridge.restart_done_signal.connect(self._on_restart_done)
         self._apply_style()
         self.setWindowOpacity(float(self.settings.get("opacity", 0.96)))
         if self.settings.get("always_on_top", False):
@@ -439,8 +780,19 @@ class Bro2HAWindow(QWidget):
 
         self._bind_hotkeys()
 
+        self.setMouseTracking(True)
+        self._resizing_cursor_active = False
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.installEventFilter(self)
+
         self._show_picker()
-        self._set_status("Choose a sound source to start", "idle")
+        src_init = self.src_combo.currentData() or "auto"
+        tgt_init = self.tgt_combo.currentData() or "en"
+        if src_init != "auto" and src_init == tgt_init:
+            self._set_status("Source and target languages are the same", "error")
+        else:
+            self._set_status("Choose a sound source to start", "idle")
         self._set_device("CUDA" if self._cuda_available() else "CPU")
 
     # ------------------------------------------------------------ UI build
@@ -461,20 +813,12 @@ class Bro2HAWindow(QWidget):
         root.setSpacing(0)
         outer.addLayout(root, 1)
 
-        # -- header
+        # -- header (minimal: starts directly with language pair, no app title text)
         self.header = DragArea(self)
         self.header.setFixedHeight(60)
         h = QHBoxLayout(self.header)
         h.setContentsMargins(14, 6, 10, 6)
         h.setSpacing(10)
-
-        self.brand_dot = QLabel("●", self.header)
-        self.brand_dot.setStyleSheet(f"color: {self.settings['accent_color']}; font-size: 14px;")
-        self.brand = QLabel("Bro2HA Translator", self.header)
-        self.brand.setObjectName("brand")
-        h.addWidget(self.brand_dot)
-        h.addWidget(self.brand)
-        h.addSpacing(14)
 
         self.src_combo = QComboBox(self.header)
         for name, code in SRC_LANGUAGES:
@@ -496,26 +840,15 @@ class Bro2HAWindow(QWidget):
 
         h.addStretch(1)
 
-        self.status_lbl = QLabel("", self.header)
-        self.status_lbl.setObjectName("status")
-        h.addWidget(self.status_lbl)
-
-        self.stop_btn = QPushButton("Stop", self.header)
-        self.stop_btn.setObjectName("danger")
-        self.stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.stop_btn.clicked.connect(self._stop_and_go_idle)
-        self.stop_btn.hide()
-        h.addWidget(self.stop_btn)
-
+        self.lock_badge = QLabel("Locked · click-through", self.header)
+        self.lock_badge.setObjectName("lockBadge")
+        self.lock_badge.hide()
+        h.addWidget(self.lock_badge)
 
         self.level_meter = LevelMeter(self.settings["accent_color"], self.header)
         h.addWidget(self.level_meter)
 
-        self.mic_btn = IconButton("mic", self.header, checkable=True)
-        self.mic_btn.setToolTip("Translate my voice (microphone)")
-        self.mic_btn.clicked.connect(self._toggle_mic)
-        h.addWidget(self.mic_btn)
-
+        # Standard Windows button order: Pin · Minimize (—) · Maximize (□) · Close (×)
         self.pin_btn = IconButton("pin", self.header, checkable=True)
         self.pin_btn.setToolTip("Always on top")
         self.pin_btn.clicked.connect(self._toggle_always_on_top)
@@ -525,6 +858,11 @@ class Bro2HAWindow(QWidget):
         self.min_btn.setToolTip("Minimize")
         self.min_btn.clicked.connect(self.showMinimized)
         h.addWidget(self.min_btn)
+
+        self.max_btn = IconButton("max", self.header)
+        self.max_btn.setToolTip("Maximize / Restore")
+        self.max_btn.clicked.connect(self._toggle_maximize)
+        h.addWidget(self.max_btn)
 
         self.close_btn = IconButton("close", self.header)
         self.close_btn.setToolTip("Close")
@@ -549,15 +887,30 @@ class Bro2HAWindow(QWidget):
         self.stack.addWidget(self.picker_page)
         self.stack.addWidget(self.live_page)
 
-        # -- footer
+        # -- footer: single minimal lower-left "Keep chats" slider (right-most tick = Infinite)
         footer = QHBoxLayout()
-        footer.setContentsMargins(10, 6, 0, 0)
-        self.footer_lbl = QLabel("", self)
-        self.footer_lbl.setObjectName("muted")
-        footer.addWidget(self.footer_lbl)
+        footer.setContentsMargins(10, 6, 10, 4)
+        footer.setSpacing(12)
+
+        raw_limit = self.settings.get("history_limit", 20)
+        limit_val = 0 if raw_limit in (None, 0) else max(0, int(raw_limit))
+        slider_init = self.INFINITE_SLIDER_VAL if limit_val <= 0 else max(5, min(100, limit_val))
+        self.footer_limit_lbl = QLabel(
+            "Keep chats: Infinite" if limit_val <= 0 else f"Keep last {limit_val} chats", self
+        )
+        self.footer_limit_lbl.setObjectName("muted")
+        footer.addWidget(self.footer_limit_lbl)
+
+        self.history_slider = QSlider(Qt.Orientation.Horizontal, self)
+        self.history_slider.setRange(5, self.INFINITE_SLIDER_VAL)
+        self.history_slider.setSingleStep(1)
+        self.history_slider.setValue(slider_init)
+        self.history_slider.setFixedWidth(136)
+        self.history_slider.setToolTip("Keep last N chats (far right = Infinite)")
+        self.history_slider.valueChanged.connect(self._on_history_slider_changed)
+        footer.addWidget(self.history_slider)
+
         footer.addStretch(1)
-        grip = QSizeGrip(self)
-        footer.addWidget(grip, 0, Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignRight)
         root.addLayout(footer)
 
     def _build_rail(self) -> QWidget:
@@ -568,7 +921,8 @@ class Bro2HAWindow(QWidget):
         v.setContentsMargins(0, 16, 0, 16)
         v.setSpacing(12)
         v.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-        self.rail_logo = LogoButton(os.path.join(BASE_DIR, "icon.png"), rail)
+        logo_path = os.path.join(BUNDLE_DIR, "assets", "Pravda Translations.png")
+        self.rail_logo = LogoButton(logo_path, rail)
         self.rail_logo.clicked.connect(self._go_live)
         v.addWidget(self.rail_logo)
         v.addSpacing(10)
@@ -598,33 +952,44 @@ class Bro2HAWindow(QWidget):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(14)
 
-        # Left: whole computer
+        # Left: whole computer + microphone selector
         left = QFrame(page)
         left.setObjectName("card")
         left.setFixedWidth(300)
         lv = QVBoxLayout(left)
         lv.setContentsMargins(20, 20, 20, 20)
         lv.setSpacing(10)
-        title = QLabel("Everything on this PC", left)
+        title = QLabel("Audio sources", left)
         title.setObjectName("emptyTitle")
         lv.addWidget(title)
-        desc = QLabel("Translates all sound that plays through your speakers or headphones "
-                      "(system loopback). Apps are not separated.", left)
+        desc = QLabel("Translate all sound playing through your speakers or headphones, "
+                      "or pick a microphone below.", left)
         desc.setObjectName("subtitle")
         desc.setWordWrap(True)
         lv.addWidget(desc)
-        lv.addStretch(1)
         self.btn_desktop = QPushButton("Listen to computer sound", left)
         self.btn_desktop.setObjectName("primary")
         self.btn_desktop.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_desktop.clicked.connect(self._start_desktop_loopback)
         lv.addWidget(self.btn_desktop)
+
+        lv.addSpacing(8)
+        mic_lbl = QLabel("MICROPHONE", left)
+        mic_lbl.setObjectName("sectionLabel")
+        lv.addWidget(mic_lbl)
+
+        self.mic_combo = QComboBox(left)
+        self.mic_combo.setToolTip("Select microphone input device")
+        self.mic_combo.currentIndexChanged.connect(self._on_mic_combo_changed)
+        lv.addWidget(self.mic_combo)
+
         self.btn_mic = QPushButton("🎙  Translate my voice", left)
         self.btn_mic.setObjectName("ghost")
         self.btn_mic.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_mic.setToolTip("Speech from your microphone, translated live")
+        self.btn_mic.setToolTip("Speech from the selected microphone, translated live")
         self.btn_mic.clicked.connect(self._start_mic)
         lv.addWidget(self.btn_mic)
+        lv.addStretch(1)
         row.addWidget(left)
 
         # Right: one application
@@ -698,26 +1063,15 @@ class Bro2HAWindow(QWidget):
         head.addWidget(self.col_trans, 1)
         v.addLayout(head)
 
-        self.transcript = TranscriptView(int(self.settings.get("history_limit", 20)), page)
+        raw_limit = self.settings.get("history_limit", 20)
+        init_limit = 0 if raw_limit in (None, 0) else max(0, int(raw_limit))
+        self.transcript = TranscriptView(init_limit, page)
         v.addWidget(self.transcript, 1)
 
         bar = QHBoxLayout()
         bar.setContentsMargins(12, 0, 12, 0)
         bar.setSpacing(8)
-        self.limit_lbl = QLabel("", page)
-        self.limit_lbl.setObjectName("pill")
-        bar.addWidget(self.limit_lbl)
         bar.addStretch(1)
-
-        self.copy_orig_btn = QPushButton("Copy original", page)
-        self.copy_orig_btn.setObjectName("copyBtn")
-        self.copy_orig_btn.clicked.connect(lambda: self._copy("orig", self.copy_orig_btn))
-        bar.addWidget(self.copy_orig_btn)
-
-        self.copy_trans_btn = QPushButton("Copy translation", page)
-        self.copy_trans_btn.setObjectName("copyBtn")
-        self.copy_trans_btn.clicked.connect(lambda: self._copy("trans", self.copy_trans_btn))
-        bar.addWidget(self.copy_trans_btn)
 
         self.clear_btn = QPushButton("Clear chat", page)
         self.clear_btn.setObjectName("ghost")
@@ -732,7 +1086,6 @@ class Bro2HAWindow(QWidget):
     def _apply_style(self):
         self.setStyleSheet(build_stylesheet(self.settings))
         self.setFont(pick_font(self.settings.get("font_family", ""), int(self.settings.get("font_size", 15))))
-        self.brand_dot.setStyleSheet(f"color: {self.settings['accent_color']}; font-size: 14px;")
         self.level_meter.set_accent(self.settings["accent_color"])
         for btn in self.findChildren(IconButton):
             btn.set_colors(self.settings["muted_color"], self.settings["accent_color"])
@@ -741,22 +1094,40 @@ class Bro2HAWindow(QWidget):
         self._update_limit_label()
 
     def _update_limit_label(self):
-        n = int(self.settings.get("history_limit", 20))
-        self.limit_lbl.setText(f"Keeps last {n} sentences" if n > 0 else "Keeps all sentences")
+        raw = self.settings.get("history_limit", 20)
+        n = 0 if raw in (None, 0) else max(0, int(raw))
+        txt = "Keep chats: Infinite" if n <= 0 else f"Keep last {n} chats"
+        if hasattr(self, "footer_limit_lbl"):
+            self.footer_limit_lbl.setText(txt)
+        if hasattr(self, "history_slider"):
+            target_slider = self.INFINITE_SLIDER_VAL if n <= 0 else max(5, min(100, n))
+            if self.history_slider.value() != target_slider:
+                self.history_slider.blockSignals(True)
+                self.history_slider.setValue(target_slider)
+                self.history_slider.blockSignals(False)
+
+    def _on_history_slider_changed(self, value: int):
+        slider_val = int(value)
+        limit = 0 if slider_val >= self.INFINITE_SLIDER_VAL else slider_val
+        self.settings["history_limit"] = limit
+        self.transcript.set_limit(limit)
+        self._update_limit_label()
+        self._schedule_save()
 
     def _set_status(self, text: str, state: str = "idle"):
-        self.status_lbl.setText(text)
-        self.status_lbl.setProperty("state", state)
-        self.status_lbl.style().unpolish(self.status_lbl)
-        self.status_lbl.style().polish(self.status_lbl)
+        if state == "error":
+            logger.warning("Status error: %s", text)
+            if hasattr(self, "toast"):
+                self.toast.show_message(text, hold_ms=2200, show_check=False)
+        else:
+            logger.info("Status [%s]: %s", state, text)
 
     def _set_device(self, dev: str):
         self.device_label = "GPU" if "CUDA" in (dev or "").upper() else "CPU"
         self._refresh_device_badge()
 
     def _refresh_device_badge(self):
-        self.footer_lbl.setText(f"Recognition: {self.device_label} · model "
-                                f"{self._effective_model_label()} · pause {self.settings.get('silence_pause', 0.6):.1f}s")
+        pass
 
     def _effective_model_label(self) -> str:
         m = self.settings.get("whisper_model", "auto")
@@ -777,7 +1148,6 @@ class Bro2HAWindow(QWidget):
         self.stack.setCurrentWidget(self.picker_page)
         self.rail_apps.setChecked(True)
         self.rail_logo.set_active(False)
-        self.stop_btn.hide()
         self._populate_apps(force=True)
         self._refresh_timer.start()
 
@@ -786,14 +1156,40 @@ class Bro2HAWindow(QWidget):
         self.stack.setCurrentWidget(self.live_page)
         self.rail_logo.set_active(True)
         self.rail_apps.setChecked(False)
-        self.stop_btn.show()
         self._update_column_titles()
 
     def _update_column_titles(self):
         self.col_orig.setText(f"ORIGINAL · {self.src_combo.currentText().upper()}")
         self.col_trans.setText(f"TRANSLATION · {self.tgt_combo.currentText().upper()}")
 
+    def _populate_mics(self):
+        if not hasattr(self, "mic_combo"):
+            return
+        prev_idx = self._selected_mic_device["index"] if isinstance(self._selected_mic_device, dict) else None
+        try:
+            mics = get_input_devices()
+        except Exception as e:
+            logger.warning("Could not enumerate microphones: %s", e)
+            mics = []
+        self.mic_combo.blockSignals(True)
+        self.mic_combo.clear()
+        self.mic_combo.addItem("Default microphone", None)
+        select_pos = 0
+        for mic in mics:
+            label = f"{mic['name']} (default)" if mic.get("is_default") else mic["name"]
+            self.mic_combo.addItem(label, mic)
+            if prev_idx is not None and mic["index"] == prev_idx:
+                select_pos = self.mic_combo.count() - 1
+        self.mic_combo.setCurrentIndex(select_pos)
+        self.mic_combo.blockSignals(False)
+        self._selected_mic_device = self.mic_combo.currentData()
+
+    def _on_mic_combo_changed(self):
+        self._selected_mic_device = self.mic_combo.currentData()
+
     def _populate_apps(self, force: bool = False):
+        if force:
+            self._populate_mics()
         apps = get_active_audio_apps()
         signature = tuple((a["name"], tuple(a["pids"]), a["active"]) for a in apps)
         if not force and signature == self._app_signature:
@@ -836,50 +1232,115 @@ class Bro2HAWindow(QWidget):
         self.apps_empty.setVisible(bool(self.apps_empty.text()))
 
     # ------------------------------------------------------------ capture
-    RESTART_KEYS = ("whisper_model", "beam_size", "translator_backend", "api_keys",
-                    "openai_base_url", "openai_model", "anthropic_model")
+    RESTART_KEYS = ("whisper_model", "beam_size", "translator_backend", "local_ct2_model",
+                    "deepseek_model", "api_keys", "openai_base_url", "openai_model", "anthropic_model")
+    STYLE_KEYS = ("theme", "bg_color", "card_color", "border_color", "text_color",
+                  "muted_color", "accent_color", "trans_color", "font_family",
+                  "font_size", "history_limit", "silence_pause", "music_mode")
+
+    def _schedule_save(self):
+        self._save_timer.start()
 
     # ------------------------------------------------------------ transcriber
+    def _create_transcriber(self, src: str, tgt: str, cfg_snapshot: dict = None) -> TranscriberWorker:
+        cfg = cfg_snapshot if cfg_snapshot is not None else self.settings
+        err_cb = lambda msg: self.bridge.trans_error_signal.emit(msg)
+        return TranscriberWorker(
+            audio_queue=self.audio_queue,
+            orig_callback=lambda sid, t, f: self.bridge.orig_signal.emit(sid, t, f),
+            trans_callback=lambda sid, t, f: self.bridge.trans_signal.emit(sid, t, f),
+            status_callback=lambda s: self.bridge.status_signal.emit(s),
+            device_callback=lambda d: self.bridge.device_signal.emit(d),
+            error_callback=err_cb,
+            source_lang=src,
+            target_lang=tgt,
+            model_name=cfg.get("whisper_model", "auto"),
+            beam_size=int(cfg.get("beam_size", 2)),
+            translator=make_translator(cfg, error_callback=err_cb),
+            music_mode=bool(cfg.get("music_mode", False)),
+            initial_prompt=cfg.get("initial_prompt", ""),
+            context_assist=bool(cfg.get("context_assist", True)),
+            context_window=int(cfg.get("context_window", 4)),
+            stt_activity_callback=lambda: self.bridge.pipe_pulse_signal.emit("stt"),
+            tl_activity_callback=lambda: self.bridge.pipe_pulse_signal.emit("tl"),
+        )
+
     def _ensure_transcriber(self):
-        src = self.src_combo.currentData() or "auto"
-        tgt = self.tgt_combo.currentData() or "en"
+        src = self.src_combo.currentData() or self.settings.get("src_lang") or "auto"
+        tgt = self.tgt_combo.currentData() or self.settings.get("tgt_lang") or "en"
         if self.transcriber_thread is None or not self.transcriber_thread.is_alive():
-            self.transcriber_thread = TranscriberWorker(
-                audio_queue=self.audio_queue,
-                orig_callback=lambda sid, t, f: self.bridge.orig_signal.emit(sid, t, f),
-                trans_callback=lambda sid, t, f: self.bridge.trans_signal.emit(sid, t, f),
-                status_callback=lambda s: self.bridge.status_signal.emit(s),
-                device_callback=lambda d: self.bridge.device_signal.emit(d),
-                source_lang=src,
-                target_lang=tgt,
-                model_name=self.settings.get("whisper_model", "auto"),
-                beam_size=int(self.settings.get("beam_size", 2)),
-                translator=make_translator(self.settings),
-            )
+            self.audio_queue.reset_stop()
+            self.transcriber_thread = self._create_transcriber(src, tgt)
             self.transcriber_thread.start()
         else:
             self.transcriber_thread.set_languages(src, tgt)
+            self.transcriber_thread.set_music_mode(bool(self.settings.get("music_mode", False)))
 
     def _stop_transcriber(self):
-        t = self.transcriber_thread
+        with self._restart_lock:
+            self._restart_gen += 1
+            t = self.transcriber_thread
+            self.transcriber_thread = None
         if t is None:
             return
         t.stop()
-        try:
-            self.audio_queue.put(None, timeout=1)
-        except queue.Full:
-            pass
+        self.audio_queue.request_stop()
         t.join(timeout=8)
-        self.transcriber_thread = None
+
+    def _restart_transcriber_async(self, listening: bool):
+        """Restarts TranscriberWorker on a background thread so the Qt GUI never freezes."""
+        with self._restart_lock:
+            self._restart_gen += 1
+            gen = self._restart_gen
+            old_worker = self.transcriber_thread
+            self.transcriber_thread = None
+
+        src = self.src_combo.currentData() or self.settings.get("src_lang") or "auto"
+        tgt = self.tgt_combo.currentData() or self.settings.get("tgt_lang") or "en"
+        cfg_snapshot = dict(self.settings)
+        cfg_snapshot["api_keys"] = dict(self.settings.get("api_keys", {}))
+        logger.info("Restarting recognition engine...")
+
+        def _worker_restart():
+            if old_worker is not None:
+                old_worker.stop()
+                self.audio_queue.request_stop()
+                old_worker.join(timeout=8)
+            with self._restart_lock:
+                if gen != self._restart_gen:
+                    return
+            new_worker = None
+            if listening:
+                self.audio_queue.reset_stop()
+                new_worker = self._create_transcriber(src, tgt, cfg_snapshot=cfg_snapshot)
+                new_worker.start()
+            self.bridge.restart_done_signal.emit(gen, new_worker)
+
+        t = threading.Thread(target=_worker_restart, name="TranscriberRestart", daemon=True)
+        self._restart_thread = t
+        t.start()
+
+    def _on_restart_done(self, gen: int, new_worker):
+        with self._restart_lock:
+            if gen != self._restart_gen:
+                if new_worker is not None:
+                    new_worker.stop()
+                return
+            self.transcriber_thread = new_worker
+        self._refresh_device_badge()
 
     # ------------------------------------------------------------ capture
     def _stop_capture(self):
-        if self.capture_thread:
-            self.capture_thread.stop()
-            self.capture_thread = None
+        old = self.capture_thread
+        self.capture_thread = None
+        if old is not None:
+            old.stop()
+            old.join(timeout=2.0)
+        self.audio_queue.flush()
+        if self.transcriber_thread is not None and hasattr(self.transcriber_thread, "reset_context"):
+            self.transcriber_thread.reset_context()
         self.active_source = None
         self.capture_is_mic = False
-        self.mic_btn.setChecked(False)
 
     def _stop_and_go_idle(self):
         self._stop_capture()
@@ -896,7 +1357,11 @@ class Bro2HAWindow(QWidget):
             audio_queue=self.audio_queue,
             status_callback=lambda s: self.bridge.status_signal.emit(s),
             level_callback=lambda rms: self.bridge.level_signal.emit(rms),
-            silence_pause=float(self.settings.get("silence_pause", 0.6)),
+            silence_pause=float(self.settings.get("silence_pause", 0.5)),
+            music_mode=bool(self.settings.get("music_mode", False)),
+            app_name=info.get("name"),
+            id_counter=self.sentence_counter,
+            error_callback=lambda m: self.bridge.trans_error_signal.emit(m),
         )
         self.capture_thread.start()
         self._begin_live(f"Listening · {self.active_source}")
@@ -915,31 +1380,37 @@ class Bro2HAWindow(QWidget):
             audio_queue=self.audio_queue,
             status_callback=lambda s: self.bridge.status_signal.emit(s),
             level_callback=lambda rms: self.bridge.level_signal.emit(rms),
-            silence_pause=float(self.settings.get("silence_pause", 0.6)),
+            silence_pause=float(self.settings.get("silence_pause", 0.5)),
+            music_mode=bool(self.settings.get("music_mode", False)),
+            id_counter=self.sentence_counter,
+            error_callback=lambda m: self.bridge.trans_error_signal.emit(m),
         )
         self.capture_thread.start()
         self._begin_live("Listening · Computer sound")
 
     def _start_mic(self):
         self._stop_capture()
-        try:
-            dev = get_default_input_device()
-        except Exception as e:
-            self._set_status(f"No microphone found: {e}", "error")
-            self.mic_btn.setChecked(False)
-            return
+        dev = self._selected_mic_device
+        if not isinstance(dev, dict):
+            try:
+                dev = get_default_input_device()
+            except Exception as e:
+                self._set_status(f"No microphone found: {e}", "error")
+                return
         self._ensure_transcriber()
-        self.active_source = "My voice"
+        self.active_source = f"Mic · {dev.get('name', 'Microphone')}"
         self.capture_is_mic = True
         self.capture_thread = WASAPILoopbackCapture(
             device_info=dev,
             audio_queue=self.audio_queue,
             status_callback=lambda s: self.bridge.status_signal.emit(s),
             level_callback=lambda rms: self.bridge.level_signal.emit(rms),
-            silence_pause=float(self.settings.get("silence_pause", 0.6)),
+            silence_pause=float(self.settings.get("silence_pause", 0.5)),
+            music_mode=bool(self.settings.get("music_mode", False)),
+            id_counter=self.sentence_counter,
+            error_callback=lambda m: self.bridge.trans_error_signal.emit(m),
         )
         self.capture_thread.start()
-        self.mic_btn.setChecked(True)
         self._begin_live("🎙 Translating my voice")
 
     def _toggle_mic(self):
@@ -957,33 +1428,57 @@ class Bro2HAWindow(QWidget):
             self._stop_capture()
             self._set_status(msg, "error")
             self._show_picker()
-        elif msg.startswith("Loading") or msg.startswith("Model ready"):
-            if self.capture_thread is not None:
-                self.footer_lbl.setText(msg)
-            else:
-                self._set_status(msg, "busy")
         elif msg.startswith("Load error"):
             self._set_status(msg, "error")
+        else:
+            logger.info("Worker status: %s", msg)
+
+    def _on_trans_error(self, msg: str):
+        self._set_status(msg, "error")
+
+    def _hide_sid(self, sid: int):
+        self._hidden_sids[sid] = None
+        while len(self._hidden_sids) > 500:
+            oldest = next(iter(self._hidden_sids))
+            self._hidden_sids.pop(oldest, None)
+        if sid in self.transcript.rows:
+            self.transcript._remove_row(sid)
+            if self.transcript.is_empty():
+                self.transcript.empty_hint.show()
+
+    def _on_orig(self, sid: int, text: str, is_final: bool):
+        if sid in self._hidden_sids:
+            return
+        if is_subtitle_credit_text(text):
+            logger.info("Hiding subtitle-credit line (orig sid=%s): %r", sid, text)
+            self._hide_sid(sid)
+            return
+        self.transcript.upsert("orig", sid, text, is_final)
 
     def _on_trans(self, sid: int, text: str, is_final: bool):
+        if sid in self._hidden_sids:
+            return
+        if is_subtitle_credit_text(text):
+            logger.info("Hiding subtitle-credit line (trans sid=%s): %r", sid, text)
+            self._hide_sid(sid)
+            return
         self.transcript.upsert("trans", sid, text, is_final)
-        if is_final and self.capture_is_mic and self.settings.get("tts_mic_auto", True):
+        if is_final and (
+            bool(self.settings.get("tts_auto_read", False))
+            or (self.capture_is_mic and bool(self.settings.get("tts_mic_auto", True)))
+        ):
             self._speak(text)
 
     # ------------------------------------------------------------ transcript actions
     def _clear_chat(self):
+        self._hidden_sids.clear()
         self.transcript.clear()
-
-    def _copy(self, kind: str, btn: QPushButton):
-        text = self.transcript.copy_text(kind)
-        QApplication.clipboard().setText(text)
-        original = btn.text()
-        btn.setText("Copied ✓")
-        QTimer.singleShot(1200, lambda: btn.setText(original))
+        if self.transcriber_thread is not None and hasattr(self.transcriber_thread, "reset_context"):
+            self.transcriber_thread.reset_context()
 
     # ------------------------------------------------------------ speech
     def _sync_speaker(self):
-        self.speaker.enabled = bool(self.settings.get("tts_enabled", True))
+        self.speaker.enabled = bool(self.settings.get("tts_enabled", True)) or bool(self.settings.get("tts_auto_read", False))
         self.speaker.voice_name = self.settings.get("tts_voice", "auto")
         self.speaker.rate = int(self.settings.get("tts_rate", 0))
 
@@ -1020,7 +1515,7 @@ class Bro2HAWindow(QWidget):
                 errors.append(f"{action} ({combo}): {e}")
         self._hotkey_error = "; ".join(errors)
         if errors:
-            print(f"[Hotkey] {self._hotkey_error}")
+            logger.warning("Hotkey registration issues: %s", self._hotkey_error)
 
     def _on_action(self, name: str):
         if name == "toggle_click_through":
@@ -1041,8 +1536,12 @@ class Bro2HAWindow(QWidget):
         tgt = self.tgt_combo.currentData() or "en"
         self.settings["src_lang"] = src
         self.settings["tgt_lang"] = tgt
-        save_settings(self.settings)
+        self._schedule_save()
         self._update_column_titles()
+        if src != "auto" and src == tgt:
+            self._set_status("Source and target languages are the same", "error")
+        elif self.capture_thread is not None:
+            self._set_status("Live", "live")
         if self.transcriber_thread and self.transcriber_thread.is_alive():
             self.transcriber_thread.set_languages(src, tgt)
 
@@ -1052,57 +1551,305 @@ class Bro2HAWindow(QWidget):
             voices = tts.list_voices()
         except Exception:
             voices = []
-        dialog = SettingsDialog(self.settings, voices=voices, parent=self)
+        dialog = SettingsDialog(self.settings, voices=voices, parent=self, restart_keys=self.RESTART_KEYS)
 
-        def on_change(changes: dict):
-            self._apply_settings(changes)
+        def on_live_change(changes: dict):
+            self._apply_settings(changes, allow_restart=False)
             dialog.show_hotkey_error(f"Not registered: {self._hotkey_error}" if self._hotkey_error
                                      else "All hotkeys are active.")
 
-        dialog.settingsChanged.connect(on_change)
+        def on_apply_restart_keys(changes: dict):
+            # Persist restart-requiring updates cleanly without force-restarting mid-session.
+            self._apply_settings(changes, allow_restart=False, immediate_save=True)
+            self.toast.show_message("Restart required to apply", hold_ms=1800, show_check=False)
+
+        dialog.settingsChanged.connect(on_live_change)
+        dialog.applyRestartRequested.connect(on_apply_restart_keys)
+        dialog.replayTutorialRequested.connect(lambda: QTimer.singleShot(80, self._launch_tutorial))
         dialog.show_hotkey_error(f"Not registered: {self._hotkey_error}" if self._hotkey_error
                                  else "All hotkeys are active.")
         dialog.exec()
 
-    def _apply_settings(self, changes: dict):
-        self.settings.update(changes)
-        save_settings(self.settings)
+    def _launch_tutorial(self):
+        if self.tutorial is not None and self.tutorial.isVisible():
+            return
+        was_picker = self.stack.currentWidget() is self.picker_page
+
+        def _ensure_picker():
+            if self.stack.currentWidget() is not self.picker_page:
+                self._show_picker()
+
+        def _ensure_live():
+            if self.stack.currentWidget() is not self.live_page:
+                self._show_live()
+
+        steps = [
+            {
+                "title": "Audio Source",
+                "description": (
+                    "Click here anytime to pick what Pravda listens to — all computer sound, "
+                    "a single app like YouTube or Discord, or your microphone."
+                ),
+                "target": lambda: self.rail_apps,
+                "prepare": _ensure_picker,
+            },
+            {
+                "title": "Languages",
+                "description": (
+                    "Pick the language being spoken on the left, and the language you want to read on the right."
+                ),
+                "target": lambda: [self.src_combo, self.tgt_combo],
+            },
+            {
+                "title": "Live Captions",
+                "description": (
+                    "Live translations appear here automatically. Hover over any box and click it to copy the text."
+                ),
+                "target": lambda: self.transcript if self.live_page.isVisible() else self.body,
+                "prepare": _ensure_live,
+            },
+            {
+                "title": "Chat History",
+                "description": (
+                    "Choose how many past lines stay on screen. Slide all the way right for Infinite history."
+                ),
+                "target": lambda: self.history_slider,
+            },
+            {
+                "title": "Clear Chat",
+                "description": (
+                    "Clears all messages on screen whenever you want a fresh start."
+                ),
+                "target": lambda: self.clear_btn,
+                "prepare": _ensure_live,
+            },
+            {
+                "title": "Pin & Window Controls",
+                "description": (
+                    "Click the Pin icon to keep Pravda above other windows. Drag the top bar to the top of your "
+                    "screen to snap fullscreen."
+                ),
+                "target": lambda: [self.pin_btn, self.min_btn, self.max_btn, self.close_btn],
+            },
+            {
+                "title": "Settings",
+                "description": (
+                    "Change text size, turn on Read Aloud, switch between Voice Chat and Music mode, "
+                    "or replay this guide anytime."
+                ),
+                "target": lambda: self.rail_settings,
+            },
+        ]
+
+        overlay = TutorialOverlay(self, steps)
+
+        def _on_done(_completed: bool):
+            self.settings["has_seen_tutorial"] = True
+            self._save_timer.stop()
+            save_settings(self.settings)
+            if was_picker:
+                self._show_picker()
+            else:
+                self._show_live()
+            self.tutorial = None
+            overlay.deleteLater()
+
+        overlay.finished.connect(_on_done)
+        self.tutorial = overlay
+        overlay.start()
+
+    def _apply_settings(self, changes: dict, allow_restart: bool = True, immediate_save: bool = False):
+        for k, v in changes.items():
+            if isinstance(v, dict) and isinstance(self.settings.get(k), dict):
+                self.settings[k] = {**self.settings[k], **v}
+            else:
+                self.settings[k] = v
+        if immediate_save:
+            self._save_timer.stop()
+            save_settings(self.settings)
+        else:
+            self._schedule_save()
 
         if "opacity" in changes:
             self.setWindowOpacity(float(changes["opacity"]))
         if "history_limit" in changes:
-            self.transcript.set_limit(int(changes["history_limit"]))
+            raw = changes["history_limit"]
+            lim = 0 if raw in (None, 0) else max(0, int(raw))
+            self.transcript.set_limit(lim)
+            self._update_limit_label()
+        if "silence_pause" in changes:
+            pause = float(changes["silence_pause"])
+            if self.capture_thread is not None and hasattr(self.capture_thread, "set_silence_pause"):
+                self.capture_thread.set_silence_pause(pause)
+            self._refresh_device_badge()
+        if "initial_prompt" in changes and self.transcriber_thread is not None:
+            self.transcriber_thread.set_initial_prompt(str(changes["initial_prompt"]))
+        if "context_assist" in changes and self.transcriber_thread is not None:
+            self.transcriber_thread.set_context_assist(bool(changes["context_assist"]))
+        if "context_window" in changes and self.transcriber_thread is not None:
+            self.transcriber_thread.set_context_window(int(changes["context_window"]))
+        if "music_mode" in changes:
+            enabled = bool(changes["music_mode"])
+            if self.capture_thread is not None and hasattr(self.capture_thread, "set_music_mode"):
+                self.capture_thread.set_music_mode(enabled)
+            if self.transcriber_thread is not None and hasattr(self.transcriber_thread, "set_music_mode"):
+                self.transcriber_thread.set_music_mode(enabled)
+            self._refresh_device_badge()
         if "hotkeys" in changes:
             self._bind_hotkeys()
-        if any(k in changes for k in ("tts_enabled", "tts_voice", "tts_rate")):
+        if any(k in changes for k in ("tts_enabled", "tts_auto_read", "tts_voice", "tts_rate")):
             self._sync_speaker()
-        self._apply_style()
+        if any(k in changes for k in self.STYLE_KEYS):
+            self._apply_style()
 
-        if any(k in changes for k in self.RESTART_KEYS) and self.transcriber_thread is not None:
+        if allow_restart and any(k in changes for k in self.RESTART_KEYS) and (
+            self.transcriber_thread is not None or self._restart_thread is not None
+        ):
             listening = self.capture_thread is not None
-            self._stop_transcriber()
-            if listening:
-                self._ensure_transcriber()
+            self._restart_transcriber_async(listening=listening)
+
+    def _apply_snap_zone(self, zone: str, avail_rect: QRect, saved_normal: QRect = None):
+        if zone == "max":
+            if not self.isMaximized():
+                if saved_normal is not None:
+                    self._normal_geometry = QRect(saved_normal)
+                elif self._snap_state is None:
+                    self._normal_geometry = self.geometry()
+                self._snap_state = "max"
+                self.showMaximized()
+                self.max_btn.set_icon("restore")
+        elif zone in ("left", "right"):
+            if saved_normal is not None:
+                self._normal_geometry = QRect(saved_normal)
+            elif self._snap_state is None and not self.isMaximized():
+                self._normal_geometry = self.geometry()
+            if self.isMaximized():
+                self.showNormal()
+            self._snap_state = zone
+            self.setGeometry(snap_target_geometry(zone, avail_rect))
+            self.max_btn.set_icon("max")
+        if self.is_locked:
+            self._set_click_through(True)
+
+    def _restore_from_snap_for_drag(self, global_pt, old_geo: QRect, normal_geo: QRect):
+        from ui_components import compute_tear_off_topleft
+
+        self._snap_state = None
+        if self.isMaximized():
+            self.showNormal()
+        nx, ny = compute_tear_off_topleft(
+            global_pt.x(), global_pt.y(),
+            old_geo.x(), old_geo.y(), old_geo.width(), normal_geo.width(),
+        )
+        self.setGeometry(nx, ny, normal_geo.width(), normal_geo.height())
+        self.max_btn.set_icon("max")
+        if self.is_locked:
+            self._set_click_through(True)
+
+    def _toggle_maximize(self):
+        if self.isMaximized() or self._snap_state in ("max", "left", "right"):
+            if self.isMaximized():
+                self.showNormal()
+            self._snap_state = None
+            if self._normal_geometry is not None:
+                self.setGeometry(self._normal_geometry)
+            self.max_btn.set_icon("max")
+        else:
+            self._normal_geometry = self.geometry()
+            self._snap_state = "max"
+            self.showMaximized()
+            self.max_btn.set_icon("restore")
+        if self.is_locked:
+            self._set_click_through(True)
+
+    def changeEvent(self, event):
+        if event.type() == QEvent.Type.WindowStateChange and hasattr(self, "max_btn"):
+            if self.isMaximized():
+                self._snap_state = "max"
+                self.max_btn.set_icon("restore")
+            elif self._snap_state == "max":
+                self._snap_state = None
+                self.max_btn.set_icon("max")
+        super().changeEvent(event)
+
+    def _edges_at_global_pos(self, global_pt) -> Qt.Edge:
+        if self.is_locked or self.isMaximized():
+            return Qt.Edge(0)
+        local = self.mapFromGlobal(global_pt)
+        return hit_test_edges(local.x(), local.y(), self.width(), self.height(), RESIZE_BORDER_PX)
+
+    def _clear_resize_cursor(self):
+        if self._resizing_cursor_active:
+            QApplication.restoreOverrideCursor()
+            self._resizing_cursor_active = False
+
+    def _set_resize_cursor(self, cursor_shape):
+        if self._resizing_cursor_active:
+            QApplication.changeOverrideCursor(cursor_shape)
+        else:
+            QApplication.setOverrideCursor(cursor_shape)
+            self._resizing_cursor_active = True
+
+    def eventFilter(self, obj, event):
+        """
+        Pure Qt all-edge/corner resize using startSystemResize(edges).
+        Replaces WM_NCHITTEST nativeEvent which crashes QtCore.pyd on PyQt6 6.12 + Python 3.14.
+        """
+        etype = event.type()
+        if etype in (QEvent.Type.MouseMove, QEvent.Type.MouseButtonPress, QEvent.Type.Leave):
+            if self.is_locked or self.isMaximized() or not self.isVisible():
+                self._clear_resize_cursor()
+                return False
+            if not isinstance(obj, QWidget) or obj.window() is not self:
+                return False
+            if etype == QEvent.Type.Leave:
+                if obj is self:
+                    self._clear_resize_cursor()
+                return False
+            global_pt = event.globalPosition().toPoint()
+            edges = self._edges_at_global_pos(global_pt)
+            if etype == QEvent.Type.MouseMove:
+                if event.buttons() == Qt.MouseButton.NoButton:
+                    cur = _cursor_for_edges(edges)
+                    if cur is not None:
+                        self._set_resize_cursor(cur)
+                    else:
+                        self._clear_resize_cursor()
+                return False
+            if etype == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                if edges != Qt.Edge(0):
+                    win_handle = self.windowHandle()
+                    if win_handle is not None:
+                        self._clear_resize_cursor()
+                        if win_handle.startSystemResize(edges):
+                            return True
+        return super().eventFilter(obj, event)
 
     def _toggle_always_on_top(self):
         on = self.pin_btn.isChecked()
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, on)
         self.settings["always_on_top"] = on
-        save_settings(self.settings)
+        self._schedule_save()
         self.show()
+        # Re-apply WS_EX_TRANSPARENT because setWindowFlag recreates the native Win32 handle.
+        if self.is_locked:
+            self._set_click_through(True)
 
     # ------------------------------------------------------------ click-through
     def _set_click_through(self, locked: bool):
-        self.is_locked = locked
+        self.is_locked = bool(locked)
         try:
             hwnd = int(self.winId())
             ex = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-            if locked:
+            if self.is_locked:
                 ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_TRANSPARENT | WS_EX_LAYERED)
             else:
                 ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex & ~WS_EX_TRANSPARENT)
         except Exception as e:
-            print(f"[ClickThrough] Error: {e}")
+            logger.warning("Click-through toggle error: %s", e)
+        if hasattr(self, "lock_badge"):
+            self.lock_badge.setVisible(self.is_locked)
+        self.update()
 
     def _toggle_click_through(self):
         self._set_click_through(not self.is_locked)
@@ -1113,15 +1860,18 @@ class Bro2HAWindow(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
         path = QPainterPath()
-        path.addRoundedRect(rect, 22, 22)
+        path.addRoundedRect(rect, 14, 14)
         p.fillPath(path, QColor(self.settings["bg_color"]))
-        p.save()
-        p.setClipPath(path)
-        w, h = rect.width(), rect.height()
-        self._glow(p, rect, w * 1.0, -h * 0.15, max(w, h) * 0.55, QColor(249, 115, 22, 70))
-        self._glow(p, rect, -w * 0.1, h * 1.1, max(w, h) * 0.6, QColor(59, 130, 246, 70))
-        p.restore()
-        p.setPen(QPen(QColor(self.settings["border_color"]), 1))
+        # Matte editorial look: no neon glows; crisp subtle hairline border.
+        if self.settings.get("theme") != "Pravda":
+            p.save()
+            p.setClipPath(path)
+            w, h = rect.width(), rect.height()
+            self._glow(p, rect, w * 1.0, -h * 0.15, max(w, h) * 0.55, QColor(249, 115, 22, 40))
+            self._glow(p, rect, -w * 0.1, h * 1.1, max(w, h) * 0.6, QColor(59, 130, 246, 40))
+            p.restore()
+        border_color = QColor(self.settings["accent_color"] if self.is_locked else self.settings["border_color"])
+        p.setPen(QPen(border_color, 1.5 if self.is_locked else 1))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawPath(path)
         p.end()
@@ -1139,11 +1889,25 @@ class Bro2HAWindow(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.settings["window_width"] = self.width()
-        self.settings["window_height"] = self.height()
+        if hasattr(self, "toast"):
+            self.toast.reposition()
+        if self.tutorial is not None and self.tutorial.isVisible():
+            self.tutorial.reposition()
+        if not self.isMaximized() and self._snap_state is None:
+            self.settings["window_width"] = self.width()
+            self.settings["window_height"] = self.height()
 
     def closeEvent(self, event):
+        self._clear_resize_cursor()
+        if hasattr(self, "header") and hasattr(self.header, "hide_snap_preview"):
+            self.header.hide_snap_preview()
+            if hasattr(self.header, "_preview"):
+                self.header._preview.close()
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.removeEventFilter(self)
         self._refresh_timer.stop()
+        self._save_timer.stop()
         self._stop_capture()
         self._stop_transcriber()
         for handle in self._hotkey_handles:
@@ -1156,20 +1920,94 @@ class Bro2HAWindow(QWidget):
         super().closeEvent(event)
 
 
+class PravdaSplashScreen(QWidget):
+    """Frameless centered animated splash screen playing assets/Pravda loading screen.gif."""
+
+    def __init__(self, gif_path: str, size: int = 420):
+        super().__init__()
+        self.setWindowFlags(
+            Qt.WindowType.SplashScreen
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+        )
+        self.setFixedSize(size, size)
+        self.setStyleSheet("background: #161616; border: 1px solid #2E2E2E;")
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(1, 1, 1, 1)
+        self._lbl = QLabel(self)
+        self._lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl.setStyleSheet("background: #161616; border: none;")
+        lay.addWidget(self._lbl)
+
+        self._movie = None
+        if gif_path and os.path.isfile(gif_path):
+            self._movie = QMovie(gif_path)
+            self._movie.setScaledSize(QSize(size - 2, size - 2))
+            self._lbl.setMovie(self._movie)
+            self._movie.start()
+        else:
+            self._lbl.setText("PRAVDA")
+            self._lbl.setStyleSheet(
+                "color: #F4F1EA; font-family: Georgia, serif; font-size: 36px; "
+                "font-weight: 700; letter-spacing: 3px; background: #161616; border: none;"
+            )
+
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            self.move(
+                geo.x() + (geo.width() - self.width()) // 2,
+                geo.y() + (geo.height() - self.height()) // 2,
+            )
+
+    def stop_and_close(self):
+        if self._movie is not None:
+            self._movie.stop()
+        self.close()
+
+
 # ---------------------------------------------------------------- entry
 
 def main():
+    setup_logging(DATA_DIR)
+    install_crash_logger(DATA_DIR)
     try:
-        # Own taskbar identity, so Windows shows our icon instead of Python's
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Bro2HA.Translator")
+        # Own taskbar identity so Windows shows the Pravda icon instead of Python's
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Pravda.Translations.App")
     except Exception:
         pass
     app = QApplication(sys.argv)
-    from PyQt6.QtGui import QIcon
-    app.setWindowIcon(QIcon(os.path.join(BASE_DIR, "icon.ico")))
-    app.setApplicationName("Bro2HA Translator")
-    window = Bro2HAWindow()
-    window.show()
+    icon_path = os.path.join(BUNDLE_DIR, "assets", "pravda.ico")
+    if os.path.exists(icon_path):
+        app.setWindowIcon(QIcon(icon_path))
+    app.setApplicationName("Pravda Translations")
+
+    gif_path = os.path.join(BUNDLE_DIR, "assets", "Pravda loading screen.gif")
+    splash = PravdaSplashScreen(gif_path, size=420)
+    splash.show()
+    splash_start = time.monotonic()
+    app.processEvents()
+
+    window = PravdaWindow()
+    if os.path.exists(icon_path):
+        window.setWindowIcon(QIcon(icon_path))
+
+    # Keep the GIF animating smoothly for at least ~1.4s with a hard fallback cap (4.0s).
+    handed_off = {"done": False}
+
+    def _finish_splash():
+        if handed_off["done"]:
+            return
+        handed_off["done"] = True
+        window.show()
+        splash.stop_and_close()
+        if not window.settings.get("has_seen_tutorial", False):
+            QTimer.singleShot(350, window._launch_tutorial)
+
+    remaining_ms = max(0, int((1.4 - (time.monotonic() - splash_start)) * 1000))
+    QTimer.singleShot(remaining_ms, _finish_splash)
+    QTimer.singleShot(4000, _finish_splash)
     sys.exit(app.exec())
 
 

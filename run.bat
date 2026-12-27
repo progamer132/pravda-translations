@@ -1,11 +1,11 @@
 @echo off
-title Bro2HA Translator
+title Pravda Translations
 echo ==========================================================
-echo   Bro2HA Translator
-echo   Listening to Discord / Desktop audio only
+echo   Pravda Translations
+echo   Live speech translation for Windows
 echo ==========================================================
 echo.
-echo Launching PyQt6 Live Caption App...
+echo Launching Pravda Translations...
 python app.py
 if errorlevel 1 (
     echo.

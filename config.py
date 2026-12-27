@@ -1,16 +1,82 @@
 """
-config.py - Settings persistence, theme presets and defaults for Bro2HA Translator.
+config.py - Settings persistence, theme presets and defaults for Pravda Translations.
 """
 
 import os
+import sys
 import copy
 import json
+import shutil
+import logging
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CONFIG_FILE = os.path.join(BASE_DIR, "settings.json")
+logger = logging.getLogger(__name__)
+
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+# APP_DIR: folder containing the .exe (or script)
+APP_DIR = (
+    os.path.dirname(os.path.abspath(sys.executable))
+    if IS_FROZEN
+    else os.path.dirname(os.path.abspath(__file__))
+)
+# BUNDLE_DIR: PyInstaller _internal / _MEIPASS folder for bundled read-only assets/DLLs
+BUNDLE_DIR = (
+    getattr(sys, "_MEIPASS", APP_DIR)
+    if IS_FROZEN
+    else os.path.dirname(os.path.abspath(__file__))
+)
+BASE_DIR = APP_DIR
+
+
+def resolve_data_dir(is_frozen: bool = IS_FROZEN, app_dir: str = APP_DIR, appdata_dir: str = None) -> str:
+    """Returns %APPDATA%\\Pravda Translations when frozen, or app_dir in dev mode."""
+    if not is_frozen:
+        return app_dir
+    base = appdata_dir if appdata_dir is not None else (os.environ.get("APPDATA") or app_dir)
+    return os.path.join(base, "Pravda Translations")
+
+
+def migrate_legacy_settings(legacy_path: str, target_path: str) -> bool:
+    """Copies legacy settings.json into the new target directory once if absent."""
+    if not legacy_path or not target_path:
+        return False
+    if os.path.abspath(legacy_path) == os.path.abspath(target_path):
+        return False
+    if os.path.exists(target_path) or not os.path.isfile(legacy_path):
+        return False
+    try:
+        os.makedirs(os.path.dirname(target_path), exist_ok=True)
+        shutil.copy2(legacy_path, target_path)
+        logger.info("Migrated legacy settings from %s to %s", legacy_path, target_path)
+        return True
+    except Exception as e:
+        logger.warning("Could not migrate legacy settings (%s -> %s): %s", legacy_path, target_path, e)
+        return False
+
+
+DATA_DIR = resolve_data_dir()
+if IS_FROZEN:
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+    except Exception as e:
+        logger.warning("Could not create data dir %s: %s", DATA_DIR, e)
+    migrate_legacy_settings(
+        os.path.join(APP_DIR, "settings.json"),
+        os.path.join(DATA_DIR, "settings.json"),
+    )
+
+CONFIG_FILE = os.path.join(DATA_DIR, "settings.json")
 
 # Each theme defines the whole palette in one place.
 THEMES = {
+    "Pravda": {
+        "bg_color": "#161616",
+        "card_color": "#1E1E1E",
+        "border_color": "#2E2E2E",
+        "text_color": "#F4F1EA",
+        "muted_color": "#9E9A92",
+        "accent_color": "#E5533D",
+        "trans_color": "#F4F1EA",
+    },
     "Night Glass": {
         "bg_color": "#070A14",
         "card_color": "#0E1322",
@@ -68,23 +134,32 @@ THEMES = {
 }
 
 DEFAULT_SETTINGS = {
-    "theme": "Night Glass",
-    **THEMES["Night Glass"],
+    "theme": "Pravda",
+    **THEMES["Pravda"],
     "font_family": "Segoe UI Variable Text, Segoe UI",
     "font_size": 15,
     "opacity": 0.96,
     # "auto" = large-v3-turbo on a CUDA GPU, small on CPU-only machines
     "whisper_model": "auto",
+    "beam_size": 2,
     "src_lang": "auto",
     "tgt_lang": "en",
     # Keep only the last N sentences in each pane (0 = never auto-delete)
     "history_limit": 20,
     # Silence (seconds) that ends a sentence. Lower = faster output, more splits
     "silence_pause": 0.6,
+    # Music / Lyrics mode: bypass Silero VAD and transcribe rolling ~3.5s overlapping windows
+    "music_mode": False,
+    # Optional Whisper initial prompt to steer gaming vocabulary / suppress subtitle credits
+    "initial_prompt": "",
+    # Use recent finalized sentences to help Whisper & LLM translators infer unclear/missed words
+    "context_assist": True,
+    "context_window": 4,
     "window_width": 1120,
     "window_height": 640,
     "split_ratio": 0.5,
     "always_on_top": False,
+    "has_seen_tutorial": False,
     # Global hotkeys (keyboard-library syntax). Empty string = disabled.
     "hotkeys": {
         "toggle_click_through": "ctrl+shift+l",
@@ -93,15 +168,18 @@ DEFAULT_SETTINGS = {
         "voice_mic": "ctrl+shift+m",
         "speak_last": "ctrl+shift+r",
     },
-    # Translation: google (free default) | deepl | openai | anthropic
+    # Translation: google (free default) | local_ct2 | deepl | deepseek | openai | anthropic
     "translator_backend": "google",
+    "local_ct2_model": "JustFrederik/nllb-200-distilled-600M-ct2-int8",
+    "deepseek_model": "deepseek-chat",
     "openai_base_url": "https://api.openai.com/v1",
     "openai_model": "gpt-4o-mini",
     "anthropic_model": "claude-haiku-5-5",
-    # API keys are optional: environment variables DEEPL_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY also work
-    "api_keys": {"deepl": "", "openai": "", "anthropic": ""},
+    # API keys are optional: DEEPL_API_KEY, DEEPSEEK_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY also work
+    "api_keys": {"deepl": "", "deepseek": "", "openai": "", "anthropic": ""},
     # Text-to-speech (Windows SAPI voices)
     "tts_enabled": True,
+    "tts_auto_read": False, # automatically speak incoming finalized translations aloud
     "tts_voice": "auto",
     "tts_rate": 0,
     "tts_mic_auto": True,   # speak every finished translation of my microphone
@@ -121,16 +199,17 @@ def load_settings() -> dict:
                     else:
                         settings[k] = v
         except Exception as e:
-            print(f"[Config] Error loading settings.json: {e}")
+            logger.exception("Error loading settings.json: %s", e)
     return settings
 
 
 def save_settings(settings: dict):
     try:
+        os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
         with open(CONFIG_FILE, "w", encoding="utf-8") as f:
             json.dump(settings, f, indent=4, ensure_ascii=False)
     except Exception as e:
-        print(f"[Config] Error saving settings.json: {e}")
+        logger.exception("Error saving settings.json: %s", e)
 
 
 def apply_theme(settings: dict, theme_name: str) -> dict:

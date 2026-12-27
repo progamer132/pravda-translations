@@ -11,6 +11,8 @@ __pycache__/
 build/
 develop-eggs/
 dist/
+installer/output/
+*.lnk
 downloads/
 eggs/
 .eggs/
@@ -31,8 +33,9 @@ env/
 venv/
 ENV/
 
-# Logs and databases
+# Logs, local settings, and databases
 *.log
+settings.json
 *.sqlite3
 
 # OS / Editor files

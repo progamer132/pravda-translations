@@ -9,8 +9,11 @@ Voices come from Windows: Settings > Time & language > Speech. Install more voic
 """
 
 import queue
+import logging
 import threading
 import time
+
+logger = logging.getLogger(__name__)
 
 # Windows LCIDs (hex) for the languages the app translates into
 LANG_LCID = {
@@ -30,10 +33,21 @@ def _lcid_of(token) -> str:
         return ""
 
 
+def _ensure_comtypes_gen_dir():
+    """Ensures comtypes writes generated wrappers to a writable dir inside frozen builds."""
+    import os, sys, tempfile
+    if getattr(sys, "frozen", False):
+        import comtypes.client
+        gen_dir = os.path.join(tempfile.gettempdir(), "pravda_comtypes_gen")
+        os.makedirs(gen_dir, exist_ok=True)
+        comtypes.client.gen_dir = gen_dir
+
+
 def list_voices() -> list:
     """Returns [(name, lcid_hex)] for every installed SAPI voice. Safe to call from the GUI thread."""
     import comtypes
     import comtypes.client
+    _ensure_comtypes_gen_dir()
     comtypes.CoInitialize()
     try:
         voice = comtypes.client.CreateObject("SAPI.SpVoice")
@@ -42,7 +56,7 @@ def list_voices() -> list:
             out.append((tok.GetDescription(), _lcid_of(tok)))
         return out
     except Exception as e:
-        print(f"[TTS] Could not list voices: {e}")
+        logger.warning("Could not list TTS voices: %s", e)
         return []
     finally:
         comtypes.CoUninitialize()
@@ -99,10 +113,11 @@ class Speaker:
         try:
             import comtypes
             import comtypes.client
+            _ensure_comtypes_gen_dir()
             comtypes.CoInitialize()
             voice = comtypes.client.CreateObject("SAPI.SpVoice")
         except Exception as e:
-            print(f"[TTS] SAPI unavailable: {e}")
+            logger.warning("SAPI unavailable: %s", e)
             return
 
         while True:
@@ -125,4 +140,4 @@ class Speaker:
                         break
                     time.sleep(0.05)
             except Exception as e:
-                print(f"[TTS] Speak failed: {e}")
+                logger.warning("TTS speak failed: %s", e)
