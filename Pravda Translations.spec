@@ -33,6 +33,7 @@ hiddenimports = [
     "tts",
     "updater",
     "ui_components",
+    "PyQt6.QtNetwork",
     "comtypes.stream",
     "comtypes.client._code_cache",
     "comtypes.gen",

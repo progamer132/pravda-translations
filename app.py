@@ -21,12 +21,14 @@ import logging
 import ctypes
 import threading
 import subprocess
+import webbrowser
 
 import keyboard
 import ctranslate2
 
 from PyQt6.QtCore import Qt, pyqtSignal, QObject, QTimer, QSize, QRect, QRectF, QEvent, QPropertyAnimation, QEasingCurve
 from PyQt6.QtGui import QColor, QPainter, QPen, QPainterPath, QFont, QBrush, QRadialGradient, QMovie, QIcon
+from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QFrame, QHBoxLayout, QVBoxLayout, QLabel, QPushButton,
     QComboBox, QScrollArea, QStackedWidget, QLineEdit, QSlider, QGraphicsOpacityEffect,
@@ -34,11 +36,15 @@ from PyQt6.QtWidgets import (
 
 from log_setup import setup_logging, install_crash_logger
 from pipeline_sync import SentenceIdCounter, AudioPacketQueue
-from config import load_settings, save_settings, APP_DIR, BUNDLE_DIR, DATA_DIR, APP_VERSION, IS_FROZEN, clamp_ui_scale
+from config import (
+    load_settings, save_settings, APP_DIR, BUNDLE_DIR, DATA_DIR,
+    APP_VERSION, GITHUB_REPO, RELEASES_URL, IS_FROZEN, clamp_ui_scale,
+)
 from ui_components import (
     DragArea, LevelMeter, AppRow, SettingsDialog, TutorialOverlay, CaptionOverlayWindow,
-    snap_target_geometry, make_font, IconButton, LogoButton,
+    UpdateNotificationBanner, snap_target_geometry, make_font, IconButton, LogoButton,
 )
+from updater import UpdateCheckWorker
 from loopback_capture import (
     get_wasapi_loopback_devices, get_default_input_device, get_input_devices, WASAPILoopbackCapture,
 )
@@ -108,9 +114,141 @@ TGT_LANGUAGES = [
 ]
 LANG_NAMES = {code: name for name, code in SRC_LANGUAGES + TGT_LANGUAGES}
 
+SINGLE_INSTANCE_NAME = "PravdaTranslations_SingleInstance_v1"
+ASFW_ANY = -1
+
+
+def try_notify_existing(name: str = SINGLE_INSTANCE_NAME, timeout_ms: int = 250) -> bool:
+    """Connects to an already-running instance and sends SHOW so it raises to the front."""
+    sock = QLocalSocket()
+    sock.connectToServer(name)
+    if not sock.waitForConnected(timeout_ms):
+        sock.abort()
+        return False
+    if os.name == "nt":
+        try:
+            ctypes.windll.user32.AllowSetForegroundWindow(ASFW_ANY)
+        except Exception:
+            pass
+    try:
+        sock.write(b"SHOW\n")
+        sock.flush()
+        sock.waitForBytesWritten(300)
+    finally:
+        sock.disconnectFromServer()
+        sock.close()
+    return True
+
+
+class SingleInstanceGuard(QObject):
+    """Named QLocalServer single-instance lock with clean stale-pipe recovery and --relaunch retry."""
+
+    showRequested = pyqtSignal()
+
+    def __init__(self, name: str = SINGLE_INSTANCE_NAME, parent=None):
+        super().__init__(parent)
+        self.name = name
+        self._server = None
+        self._clients = []
+
+    def _probe_alive(self, timeout_ms: int = 150) -> bool:
+        sock = QLocalSocket()
+        sock.connectToServer(self.name)
+        alive = sock.waitForConnected(timeout_ms)
+        sock.abort()
+        sock.close()
+        return bool(alive)
+
+    def _try_listen(self) -> bool:
+        QLocalServer.removeServer(self.name)
+        server = QLocalServer(self)
+        server.newConnection.connect(self._on_new_connection)
+        if server.listen(self.name):
+            self._server = server
+            return True
+        server.close()
+        server.deleteLater()
+        return False
+
+    def acquire(self, is_relaunch: bool = False, retry_timeout_s: float = 3.0, retry_interval_ms: int = 150) -> bool:
+        if self._server is not None:
+            return True
+        if is_relaunch:
+            deadline = time.monotonic() + max(0.0, float(retry_timeout_s))
+            while True:
+                if not self._probe_alive(timeout_ms=150):
+                    if self._try_listen():
+                        return True
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(max(0.01, retry_interval_ms / 1000.0))
+            if try_notify_existing(self.name, timeout_ms=250):
+                return False
+            return self._try_listen()
+
+        if try_notify_existing(self.name, timeout_ms=250):
+            return False
+        if self._try_listen():
+            return True
+        if try_notify_existing(self.name, timeout_ms=250):
+            return False
+        return False
+
+    def _on_new_connection(self):
+        if self._server is None:
+            return
+        while self._server.hasPendingConnections():
+            sock = self._server.nextPendingConnection()
+            if sock is None:
+                continue
+            buf = bytearray()
+            self._clients.append(sock)
+
+            def _read(s=sock, b=buf):
+                if s.bytesAvailable() > 0:
+                    b.extend(bytes(s.readAll()))
+                if b"SHOW" in b:
+                    b.clear()
+                    self.showRequested.emit()
+
+            def _gone(s=sock, b=buf):
+                if s.bytesAvailable() > 0:
+                    _read(s, b)
+                if s in self._clients:
+                    self._clients.remove(s)
+                s.deleteLater()
+
+            sock.readyRead.connect(_read)
+            sock.disconnected.connect(_gone)
+            if sock.bytesAvailable() > 0:
+                _read()
+
+    def release(self):
+        for sock in list(self._clients):
+            try:
+                sock.abort()
+                sock.close()
+                sock.deleteLater()
+            except Exception:
+                pass
+        self._clients.clear()
+        if self._server is not None:
+            try:
+                self._server.close()
+                self._server.deleteLater()
+            except Exception:
+                pass
+            self._server = None
+            try:
+                QLocalServer.removeServer(self.name)
+            except Exception:
+                pass
+
+
 def build_relaunch_command(frozen: bool, executable: str, script_path: str, argv: list[str]) -> list[str]:
     """Builds the argv list to relaunch Pravda Translations cleanly after Apply & Restart."""
-    extra = [a for a in (argv or []) if a and a != "--reset-scale"]
+    extra = [a for a in (argv or []) if a and a not in ("--reset-scale", "--relaunch")]
+    extra.append("--relaunch")
     if frozen:
         return [executable, *extra]
     return [executable, os.path.abspath(script_path), *extra]
@@ -751,6 +889,8 @@ class PravdaWindow(QWidget):
         self._orig_by_sid = {}   # bounded original-line cache for CC overlay (max 100)
         self._last_cc_sid = None
         self._restarting = False
+        self._instance_guard = None
+        self._startup_update_worker = None
         self.tutorial = None
         self._selected_mic_device = None
         self._restart_lock = threading.Lock()
@@ -783,6 +923,7 @@ class PravdaWindow(QWidget):
 
         self._build_ui()
         self.caption_overlay = CaptionOverlayWindow(self.settings)
+        self.caption_overlay.positionChanged.connect(self._on_cc_position_changed)
         self.toast = ToastPill(self)
         self.transcript.row_copied.connect(lambda _t: self.toast.show_message("Copied"))
         self.bridge.orig_signal.connect(self._on_orig)
@@ -896,6 +1037,11 @@ class PravdaWindow(QWidget):
         h.addWidget(self.close_btn)
 
         root.addWidget(self.header)
+
+        # -- optional startup update banner (hidden by default; takes zero space when up to date)
+        self.update_banner = UpdateNotificationBanner(self)
+        self.update_banner.updateClicked.connect(self._on_update_banner_clicked)
+        root.addWidget(self.update_banner)
 
         # -- body card
         self.body = QFrame(self)
@@ -1123,8 +1269,84 @@ class PravdaWindow(QWidget):
         self.rail_logo.set_colors(self.settings["muted_color"], self.settings["accent_color"])
         if hasattr(self, "caption_overlay"):
             self.caption_overlay.apply_theme(self.settings)
+        if hasattr(self, "update_banner"):
+            self.update_banner.apply_theme(self.settings)
         self._refresh_device_badge()
         self._update_limit_label()
+
+    def set_instance_guard(self, guard: SingleInstanceGuard):
+        self._instance_guard = guard
+        if guard is not None:
+            guard.showRequested.connect(self._bring_to_front)
+
+    def _bring_to_front(self):
+        self.setWindowState(
+            (self.windowState() & ~Qt.WindowState.WindowMinimized) | Qt.WindowState.WindowActive
+        )
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        try:
+            if os.name == "nt":
+                ctypes.windll.user32.SetForegroundWindow(int(self.winId()))
+        except Exception:
+            pass
+
+    def _cancel_startup_update_check(self):
+        if self._startup_update_worker is not None:
+            self._startup_update_worker.cancel()
+            self._startup_update_worker = None
+
+    def start_startup_update_check(self):
+        if self._startup_update_worker is not None or self._restarting:
+            return
+        worker = UpdateCheckWorker(APP_VERSION, GITHUB_REPO, parent=self)
+        worker.finished.connect(self._on_startup_update_check_done)
+        self._startup_update_worker = worker
+        worker.start()
+
+    def _on_startup_update_check_done(self, result: dict):
+        self._startup_update_worker = None
+        if self._restarting or not hasattr(self, "update_banner"):
+            return
+        if result.get("status") == "update_available":
+            self.update_banner.show_update(
+                result.get("latest_version") or "",
+                result.get("url") or RELEASES_URL,
+            )
+
+    def _on_update_banner_clicked(self, url: str):
+        try:
+            webbrowser.open(url or RELEASES_URL)
+        except Exception as e:
+            logger.warning("Could not open update URL %s: %s", url, e)
+        if hasattr(self, "toast"):
+            self.toast.show_message("Opening update page…", hold_ms=1800, show_check=False)
+
+    def _on_cc_position_changed(self, x: int, y: int):
+        self.settings["cc_custom_pos"] = True
+        self.settings["cc_x"] = int(x)
+        self.settings["cc_y"] = int(y)
+        self._schedule_save()
+
+    def _on_cc_drag_mode_changed(self, enabled: bool):
+        if not hasattr(self, "caption_overlay"):
+            return
+        on = bool(enabled)
+        if on and not self.caption_overlay.is_enabled():
+            self.settings["cc_enabled"] = True
+            self.rail_cc.setChecked(True)
+            self.caption_overlay.set_enabled(True)
+            self._schedule_save()
+        self.caption_overlay.set_drag_mode(on)
+
+    def _on_cc_reset_position(self):
+        self.settings["cc_custom_pos"] = False
+        self.settings["cc_x"] = None
+        self.settings["cc_y"] = None
+        if hasattr(self, "caption_overlay"):
+            self.caption_overlay.apply_theme(self.settings)
+        self._schedule_save()
 
     def restore_cc_state(self):
         """Activates the floating CC bar only after the splash screen has closed."""
@@ -1283,7 +1505,8 @@ class PravdaWindow(QWidget):
     STYLE_KEYS = ("theme", "bg_color", "card_color", "border_color", "text_color",
                   "muted_color", "accent_color", "trans_color", "font_family",
                   "font_size", "history_limit", "silence_pause", "music_mode",
-                  "cc_position", "cc_show_original", "cc_font_size", "cc_width", "cc_height")
+                  "cc_position", "cc_show_original", "cc_font_size", "cc_width", "cc_height",
+                  "cc_custom_pos", "cc_x", "cc_y")
 
     def _schedule_save(self):
         self._save_timer.start()
@@ -1637,9 +1860,15 @@ class PravdaWindow(QWidget):
         dialog.applyRestartRequested.connect(on_apply_restart_keys)
         dialog.replayTutorialRequested.connect(lambda: QTimer.singleShot(80, self._launch_tutorial))
         dialog.settingsTutorialDone.connect(_on_settings_tutorial_done)
+        dialog.ccDragModeChanged.connect(self._on_cc_drag_mode_changed)
+        dialog.ccResetPositionRequested.connect(self._on_cc_reset_position)
         dialog.show_hotkey_error(f"Not registered: {self._hotkey_error}" if self._hotkey_error
                                  else "All hotkeys are active.")
-        dialog.exec()
+        try:
+            dialog.exec()
+        finally:
+            if hasattr(self, "caption_overlay"):
+                self.caption_overlay.set_drag_mode(False)
         if should_restart["flag"]:
             QTimer.singleShot(0, self._restart_application)
 
@@ -1986,8 +2215,10 @@ class PravdaWindow(QWidget):
             self.settings["window_height"] = self.height()
 
     def closeEvent(self, event):
+        self._cancel_startup_update_check()
         self._clear_resize_cursor()
         if hasattr(self, "caption_overlay"):
+            self.caption_overlay.set_drag_mode(False)
             self.caption_overlay.close()
         if hasattr(self, "header") and hasattr(self.header, "hide_snap_preview"):
             self.header.hide_snap_preview()
@@ -2007,12 +2238,15 @@ class PravdaWindow(QWidget):
                 pass
         self.speaker.shutdown()
         save_settings(self.settings)
+        if self._instance_guard is not None:
+            self._instance_guard.release()
         super().closeEvent(event)
 
     def _restart_application(self):
         if getattr(self, "_restarting", False):
             return
         self._restarting = True
+        self._cancel_startup_update_check()
         self._save_timer.stop()
         save_settings(self.settings)
         self._stop_capture()
@@ -2025,8 +2259,12 @@ class PravdaWindow(QWidget):
         self._hotkey_handles = []
         self.speaker.shutdown()
         if hasattr(self, "caption_overlay"):
+            self.caption_overlay.set_drag_mode(False)
             self.caption_overlay.close()
         self.hide()
+
+        if self._instance_guard is not None:
+            self._instance_guard.release()
 
         cmd = build_relaunch_command(
             frozen=IS_FROZEN,
@@ -2048,6 +2286,8 @@ class PravdaWindow(QWidget):
         except Exception as e:
             logger.exception("Failed to relaunch app: %s", e)
             self._restarting = False
+            if self._instance_guard is not None:
+                self._instance_guard.acquire(is_relaunch=False)
             self.show()
             if hasattr(self, "toast"):
                 self.toast.show_message("Restart failed — please reopen manually", hold_ms=3000, show_check=False)
@@ -2135,6 +2375,13 @@ def main():
     app.setApplicationName("Pravda Translations")
     app.setApplicationVersion(APP_VERSION)
 
+    # Single-instance guard before splash screen or loading Whisper/audio.
+    is_relaunch = "--relaunch" in sys.argv
+    guard = SingleInstanceGuard(SINGLE_INSTANCE_NAME, parent=app)
+    if not guard.acquire(is_relaunch=is_relaunch):
+        logger.info("Another Pravda Translations instance is already running; exiting.")
+        sys.exit(0)
+
     gif_path = os.path.join(BUNDLE_DIR, "assets", "Pravda loading screen.gif")
     splash = PravdaSplashScreen(gif_path, size=420)
     splash.show()
@@ -2142,10 +2389,11 @@ def main():
     app.processEvents()
 
     window = PravdaWindow()
+    window.set_instance_guard(guard)
     if os.path.exists(icon_path):
         window.setWindowIcon(QIcon(icon_path))
 
-    # Keep the GIF animating smoothly for at least ~1.4s with a hard fallback cap (4.0s).
+    # Keep the GIF animating smoothly for its full 1.0s duration with a hard fallback cap (4.0s).
     handed_off = {"done": False}
 
     def _finish_splash():
@@ -2155,10 +2403,11 @@ def main():
         window.show()
         splash.stop_and_close()
         window.restore_cc_state()
+        QTimer.singleShot(2000, window.start_startup_update_check)
         if not window.settings.get("has_seen_tutorial", False):
             QTimer.singleShot(350, window._launch_tutorial)
 
-    remaining_ms = max(0, int((1.4 - (time.monotonic() - splash_start)) * 1000))
+    remaining_ms = max(0, int((1.0 - (time.monotonic() - splash_start)) * 1000))
     QTimer.singleShot(remaining_ms, _finish_splash)
     QTimer.singleShot(4000, _finish_splash)
     sys.exit(app.exec())

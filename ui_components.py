@@ -29,6 +29,7 @@ from PyQt6.QtWidgets import (
 from config import (
     THEMES, apply_theme, APP_VERSION, GITHUB_REPO, RELEASES_URL,
     clamp_ui_scale, clamp_cc_width, clamp_cc_height, clamp_cc_font_size,
+    parse_optional_int,
 )
 from updater import UpdateCheckWorker
 
@@ -851,14 +852,170 @@ class _NoWheelSpinBox(QSpinBox):
         event.ignore()
 
 
+def compute_cc_position(
+    w: int,
+    h: int,
+    position: str,
+    custom_pos: bool,
+    cc_x,
+    cc_y,
+    screens=None,
+) -> tuple[int, int, QRect]:
+    """
+    Computes multi-monitor safe (x, y, avail_rect) for CaptionOverlayWindow.
+    When custom_pos is True and (cc_x, cc_y) is valid, picks the screen with the largest
+    intersection area and clamps inside its availableGeometry(). Falls back to centered
+    bottom/top preset on primaryScreen() if no screen intersects (e.g., monitor unplugged).
+    """
+    screens_list = list(screens) if screens is not None else list(QGuiApplication.screens())
+    primary = QGuiApplication.primaryScreen()
+    fallback_avail = primary.availableGeometry() if primary is not None else QRect(0, 0, 1920, 1080)
+
+    cx = parse_optional_int(cc_x)
+    cy = parse_optional_int(cc_y)
+    if custom_pos and cx is not None and cy is not None and screens_list:
+        target = QRect(cx, cy, w, h)
+        best_avail = None
+        best_area = 0
+        for scr in screens_list:
+            avail = scr.availableGeometry() if hasattr(scr, "availableGeometry") else scr
+            inter = avail.intersected(target)
+            if not inter.isEmpty():
+                area = inter.width() * inter.height()
+                if area > best_area:
+                    best_area = area
+                    best_avail = avail
+        if best_avail is not None:
+            max_x = max(best_avail.left(), best_avail.right() - w + 1)
+            max_y = max(best_avail.top(), best_avail.bottom() - h + 1)
+            x = max(best_avail.left(), min(cx, max_x))
+            y = max(best_avail.top(), min(cy, max_y))
+            return x, y, best_avail
+
+    x = fallback_avail.x() + (fallback_avail.width() - w) // 2
+    if position == "top":
+        y = fallback_avail.y() + 32
+    else:
+        y = fallback_avail.y() + fallback_avail.height() - h - 48
+    return x, y, fallback_avail
+
+
+class UpdateNotificationBanner(QFrame):
+    """
+    Non-intrusive clickable update banner shown below the header bar only when a newer
+    GitHub release is detected on startup. Hidden by default so it takes zero space.
+    """
+
+    updateClicked = pyqtSignal(str)
+    dismissed = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("updateBanner")
+        self._url = RELEASES_URL
+        self._version = ""
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(12, 5, 8, 5)
+        lay.setSpacing(8)
+
+        self.dot = QFrame(self)
+        self.dot.setFixedSize(7, 7)
+        self.dot.setObjectName("updateBannerDot")
+        lay.addWidget(self.dot, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.action_btn = QPushButton("", self)
+        self.action_btn.setObjectName("updateBannerBtn")
+        self.action_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.action_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.action_btn.clicked.connect(self._on_clicked)
+        lay.addWidget(self.action_btn, 1)
+
+        self.dismiss_btn = QPushButton("×", self)
+        self.dismiss_btn.setObjectName("updateBannerDismiss")
+        self.dismiss_btn.setToolTip("Dismiss")
+        self.dismiss_btn.setFixedSize(22, 22)
+        self.dismiss_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.dismiss_btn.clicked.connect(self._on_dismiss)
+        lay.addWidget(self.dismiss_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.apply_theme({})
+        self.hide()
+
+    def apply_theme(self, settings: dict):
+        card = settings.get("card_color", "#242424")
+        if card.upper() == "#1E1E1E":
+            card = "#242424"
+        accent = settings.get("accent_color", "#E5533D")
+        text = settings.get("text_color", "#F4F1EA")
+        muted = settings.get("muted_color", "#9E9A92")
+        self.setStyleSheet(f"""
+            QFrame#updateBanner {{
+                background: {card};
+                border: 1px solid {accent};
+                border-radius: 6px;
+            }}
+            QFrame#updateBannerDot {{
+                background: {accent};
+                border-radius: 3px;
+                border: none;
+            }}
+            QPushButton#updateBannerBtn {{
+                background: transparent;
+                border: none;
+                color: {text};
+                font-family: 'Segoe UI';
+                font-size: 12px;
+                font-weight: 600;
+                text-align: left;
+                padding: 2px 0px;
+            }}
+            QPushButton#updateBannerBtn:hover {{
+                color: {accent};
+            }}
+            QPushButton#updateBannerDismiss {{
+                background: transparent;
+                border: none;
+                border-radius: 4px;
+                color: {muted};
+                font-family: 'Segoe UI';
+                font-size: 15px;
+                font-weight: 600;
+                padding: 0px;
+            }}
+            QPushButton#updateBannerDismiss:hover {{
+                background: rgba(255, 255, 255, 0.08);
+                color: {text};
+            }}
+        """)
+
+    def show_update(self, version: str, url: str):
+        clean_ver = str(version or "").lstrip("vV").strip()
+        self._version = clean_ver
+        self._url = str(url or RELEASES_URL).strip() or RELEASES_URL
+        label = f"Update available (v{clean_ver}) — Click to update" if clean_ver else "Update available — Click to update"
+        self.action_btn.setText(label)
+        self.action_btn.setToolTip(self._url)
+        self.show()
+
+    def _on_clicked(self):
+        self.updateClicked.emit(self._url)
+
+    def _on_dismiss(self):
+        self.hide()
+        self.dismissed.emit()
+
+
 class CaptionOverlayWindow(QWidget):
     """
-    Persistent fixed-size floating click-through Closed Caption (CC) subtitle bar anchored
-    to the primary display (parent=None so minimizing or unfocusing the main window never
-    hides it). Uses a clean uniform rounded hairline border (no left accent bar), never
-    resizes on incoming captions, and stays visible until CC is toggled OFF. Re-applies
-    WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED on every show.
+    Persistent fixed-size floating click-through Closed Caption (CC) subtitle bar
+    (parent=None so minimizing or unfocusing the main window never hides it).
+    Uses a clean uniform rounded hairline border (no left accent bar), never resizes
+    on incoming captions, and stays visible until CC is toggled OFF. Supports temporary
+    unlocked drag mode for repositioning across monitors and locking back into click-through.
     """
+
+    positionChanged = pyqtSignal(int, int)
 
     GWL_EXSTYLE = -20
     WS_EX_TRANSPARENT = 0x00000020
@@ -881,7 +1038,13 @@ class CaptionOverlayWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
         self._enabled = False
+        self._drag_mode = False
+        self._dragging = False
+        self._drag_offset = QPoint()
         self._position = str(settings.get("cc_position", "bottom"))
+        self._custom_pos = bool(settings.get("cc_custom_pos", False))
+        self._cc_x = parse_optional_int(settings.get("cc_x"))
+        self._cc_y = parse_optional_int(settings.get("cc_y"))
         self._show_original = bool(settings.get("cc_show_original", False))
         self._font_size = clamp_cc_font_size(settings.get("cc_font_size", 22))
         self._cc_width = clamp_cc_width(settings.get("cc_width", 760))
@@ -937,7 +1100,10 @@ class CaptionOverlayWindow(QWidget):
         try:
             hwnd = int(self.winId())
             ex = ctypes.windll.user32.GetWindowLongW(hwnd, self.GWL_EXSTYLE)
-            wanted = ex | self.WS_EX_NOACTIVATE | self.WS_EX_TRANSPARENT | self.WS_EX_LAYERED
+            if self._drag_mode:
+                wanted = (ex | self.WS_EX_LAYERED) & ~(self.WS_EX_TRANSPARENT | self.WS_EX_NOACTIVATE)
+            else:
+                wanted = ex | self.WS_EX_NOACTIVATE | self.WS_EX_TRANSPARENT | self.WS_EX_LAYERED
             if wanted != ex:
                 ctypes.windll.user32.SetWindowLongW(hwnd, self.GWL_EXSTYLE, wanted)
         except Exception:
@@ -946,6 +1112,109 @@ class CaptionOverlayWindow(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         self._apply_win32_styles()
+
+    def _update_pill_stylesheet(self):
+        bg = QColor(self._bg_hex)
+        orig_px = max(11, self._font_size - 7)
+        if self._drag_mode:
+            border_css = "1.5px dashed #E5533D"
+        else:
+            border_css = f"1px solid {self._border_hex}"
+        self.pill.setStyleSheet(f"""
+            QFrame#ccPill {{
+                background: rgba({bg.red()}, {bg.green()}, {bg.blue()}, 218);
+                border: {border_css};
+                border-radius: 8px;
+            }}
+            QLabel#ccOrig {{
+                color: {self._muted_hex};
+                font-family: 'Segoe UI Variable Text', 'Segoe UI';
+                font-size: {orig_px}px;
+                background: transparent;
+            }}
+            QLabel#ccTrans {{
+                color: {self._text_hex};
+                font-family: 'Segoe UI Variable Text', 'Segoe UI';
+                font-size: {self._font_size}px;
+                font-weight: 600;
+                background: transparent;
+            }}
+        """)
+
+    def set_drag_mode(self, enabled: bool):
+        enabled = bool(enabled)
+        if enabled == self._drag_mode:
+            self._apply_win32_styles()
+            return
+        self._drag_mode = enabled
+        self._dragging = False
+        base_flags = (
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        if enabled:
+            flags = base_flags
+        else:
+            flags = (
+                base_flags
+                | Qt.WindowType.WindowTransparentForInput
+                | Qt.WindowType.WindowDoesNotAcceptFocus
+            )
+        was_visible = self.isVisible() or self._enabled
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, not enabled)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, not enabled)
+        self.setWindowFlags(flags)
+        self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, not enabled)
+        self.setWindowFlag(Qt.WindowType.WindowDoesNotAcceptFocus, not enabled)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, not enabled)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, not enabled)
+        cursor = Qt.CursorShape.SizeAllCursor if enabled else Qt.CursorShape.ArrowCursor
+        self.setCursor(cursor)
+        self.pill.setCursor(cursor)
+        self.orig_lbl.setCursor(cursor)
+        self.trans_lbl.setCursor(cursor)
+        self._update_pill_stylesheet()
+        if not self._trans_text:
+            self._render_idle_state()
+        if self._enabled and was_visible:
+            self._apply_geometry()
+            self.show()
+            self._apply_win32_styles()
+            self.raise_()
+        else:
+            self._apply_win32_styles()
+
+    def is_drag_mode(self) -> bool:
+        return self._drag_mode
+
+    def mousePressEvent(self, event):
+        if self._drag_mode and event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_mode and self._dragging and (event.buttons() & Qt.MouseButton.LeftButton):
+            target = event.globalPosition().toPoint() - self._drag_offset
+            self.move(target)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._drag_mode and self._dragging and event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+            self._custom_pos = True
+            self._cc_x = int(self.x())
+            self._cc_y = int(self.y())
+            self.positionChanged.emit(self._cc_x, self._cc_y)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     @staticmethod
     def _clean_text(text: str) -> str:
@@ -1013,33 +1282,16 @@ class CaptionOverlayWindow(QWidget):
         self._text_hex = settings.get("text_color", "#F4F1EA")
         self._muted_hex = settings.get("muted_color", "#9E9A92")
         self._position = str(settings.get("cc_position", "bottom"))
+        self._custom_pos = bool(settings.get("cc_custom_pos", False))
+        self._cc_x = parse_optional_int(settings.get("cc_x"))
+        self._cc_y = parse_optional_int(settings.get("cc_y"))
         self._show_original = bool(settings.get("cc_show_original", False))
         self._cc_width = clamp_cc_width(settings.get("cc_width", 760))
         self._cc_height = clamp_cc_height(settings.get("cc_height", 96))
         self._font_size = clamp_cc_font_size(settings.get("cc_font_size", 22))
 
-        bg = QColor(self._bg_hex)
         orig_px = max(11, self._font_size - 7)
-        self.pill.setStyleSheet(f"""
-            QFrame#ccPill {{
-                background: rgba({bg.red()}, {bg.green()}, {bg.blue()}, 218);
-                border: 1px solid {self._border_hex};
-                border-radius: 8px;
-            }}
-            QLabel#ccOrig {{
-                color: {self._muted_hex};
-                font-family: 'Segoe UI Variable Text', 'Segoe UI';
-                font-size: {orig_px}px;
-                background: transparent;
-            }}
-            QLabel#ccTrans {{
-                color: {self._text_hex};
-                font-family: 'Segoe UI Variable Text', 'Segoe UI';
-                font-size: {self._font_size}px;
-                font-weight: 600;
-                background: transparent;
-            }}
-        """)
+        self._update_pill_stylesheet()
         orig_font = make_font("Segoe UI Variable Text, Segoe UI", orig_px)
         orig_font.setPixelSize(orig_px)
         trans_font = make_font("Segoe UI Variable Text, Segoe UI", self._font_size, bold=True)
@@ -1055,7 +1307,9 @@ class CaptionOverlayWindow(QWidget):
     def _render_idle_state(self):
         orig_fm = QFontMetrics(self.orig_lbl.font())
         self.orig_lbl.setFixedHeight(orig_fm.height() + 4)
-        self.orig_lbl.setText("Closed captions active")
+        self.orig_lbl.setText(
+            "Drag to reposition — lock when done" if self._drag_mode else "Closed captions active"
+        )
         self.orig_lbl.show()
         self.trans_lbl.setText("")
 
@@ -1113,16 +1367,20 @@ class CaptionOverlayWindow(QWidget):
 
     def _apply_geometry(self):
         scr = QGuiApplication.primaryScreen()
-        avail = scr.availableGeometry() if scr is not None else QRect(0, 0, 1920, 1080)
-        w = min(self._cc_width, max(240, avail.width() - 32))
-        h = min(self._cc_height, max(56, avail.height() - 64))
+        primary_avail = scr.availableGeometry() if scr is not None else QRect(0, 0, 1920, 1080)
+        w = min(self._cc_width, max(240, primary_avail.width() - 32))
+        h = min(self._cc_height, max(56, primary_avail.height() - 64))
+        x, y, chosen_avail = compute_cc_position(
+            w, h, self._position, self._custom_pos, self._cc_x, self._cc_y,
+        )
+        # Re-clamp size if positioned onto a smaller secondary monitor
+        w = min(w, max(240, chosen_avail.width() - 32))
+        h = min(h, max(56, chosen_avail.height() - 64))
+        x, y, _ = compute_cc_position(
+            w, h, self._position, self._custom_pos, self._cc_x, self._cc_y,
+        )
         self.setFixedSize(w, h)
         self.pill.setFixedSize(w, h)
-        x = avail.x() + (avail.width() - w) // 2
-        if self._position == "top":
-            y = avail.y() + 32
-        else:
-            y = avail.y() + avail.height() - h - 48
         self.move(x, y)
 
 
@@ -1141,6 +1399,8 @@ class SettingsDialog(QDialog):
     applyRestartRequested = pyqtSignal(dict)
     replayTutorialRequested = pyqtSignal()
     settingsTutorialDone = pyqtSignal()
+    ccDragModeChanged = pyqtSignal(bool)
+    ccResetPositionRequested = pyqtSignal()
 
     RESTART_KEYS = (
         "whisper_model", "beam_size", "translator_backend", "local_ct2_model",
@@ -1202,6 +1462,7 @@ class SettingsDialog(QDialog):
         self.s.setdefault("api_keys", {})
         self.s["ui_scale"] = clamp_ui_scale(self.s.get("ui_scale", 1.0))
         self._initial_restart_snapshot = self._extract_restart_snapshot(self.s)
+        self._initial_settings_snapshot = self._extract_full_snapshot(self.s)
         self._pending_restart_keys = set()
         self._applied_on_accept = False
         self._checkboxes: list[PravdaCheckBox] = []
@@ -1301,12 +1562,13 @@ class SettingsDialog(QDialog):
         self.apply_btn.setObjectName("pravdaPrimary")
         self.apply_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.apply_btn.clicked.connect(self._on_apply_clicked)
+        self.apply_btn.hide()
         footer.addWidget(self.apply_btn)
-        close_btn = QPushButton("Close", self.footer_bar)
-        close_btn.setObjectName("pravdaGhost")
-        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        close_btn.clicked.connect(self.close)
-        footer.addWidget(close_btn)
+        self.close_btn = QPushButton("Close", self.footer_bar)
+        self.close_btn.setObjectName("pravdaGhost")
+        self.close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.close_btn.clicked.connect(self.close)
+        footer.addWidget(self.close_btn)
         outer.addWidget(self.footer_bar)
 
         self._apply_dialog_style()
@@ -1321,6 +1583,20 @@ class SettingsDialog(QDialog):
             else:
                 snap[k] = val
         return snap
+
+    def _extract_full_snapshot(self, cfg: dict) -> dict:
+        snap = {}
+        for k, val in cfg.items():
+            if k == "has_seen_settings_tutorial":
+                continue
+            if isinstance(val, dict):
+                snap[k] = {str(dk): ("" if dv is None else str(dv)) for dk, dv in val.items()}
+            else:
+                snap[k] = copy.deepcopy(val)
+        return snap
+
+    def _has_any_changes(self) -> bool:
+        return self._extract_full_snapshot(self.s) != self._initial_settings_snapshot
 
     def _make_checkbox(self, text: str, parent, checked: bool, on_toggle) -> PravdaCheckBox:
         cb = PravdaCheckBox(text, parent)
@@ -1638,7 +1914,7 @@ class SettingsDialog(QDialog):
 
         # Left card: Theme presets + Closed Captions (live, wrapped cleanly so no clipping at 125%-150%)
         c_left, lv = self._card(tab)
-        lv.setSpacing(6)
+        lv.setSpacing(5)
         self._tab0_left = c_left
         lv.addWidget(self._section("Theme Presets", c_left))
         chips = QGridLayout()
@@ -1662,7 +1938,7 @@ class SettingsDialog(QDialog):
             lv, c_left, "Caption position",
             [("bottom", "Bottom"), ("top", "Top")],
             str(self.s.get("cc_position", "bottom")),
-            lambda v: self._set("cc_position", v),
+            self._on_cc_position_preset,
             fixed_width=130,
         )
         self.cc_font_slider = self._slider_row(
@@ -1689,6 +1965,23 @@ class SettingsDialog(QDialog):
             lambda v: self._set("cc_show_original", bool(v)),
         )
         lv.addWidget(self.cc_orig_check)
+
+        cc_pos_btns = QHBoxLayout()
+        cc_pos_btns.setSpacing(6)
+        self.cc_move_btn = QPushButton("Move CC Box", c_left)
+        self.cc_move_btn.setObjectName("modeSeg")
+        self.cc_move_btn.setCheckable(True)
+        self.cc_move_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cc_move_btn.toggled.connect(self._on_cc_move_toggled)
+        cc_pos_btns.addWidget(self.cc_move_btn, 1)
+
+        self.cc_reset_pos_btn = QPushButton("Reset Position", c_left)
+        self.cc_reset_pos_btn.setObjectName("pravdaGhost")
+        self.cc_reset_pos_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cc_reset_pos_btn.clicked.connect(self._on_cc_reset_position)
+        cc_pos_btns.addWidget(self.cc_reset_pos_btn, 1)
+        lv.addLayout(cc_pos_btns)
+
         lv.addStretch(1)
 
         # Right card: Typography, Opacity, History, UI Scale
@@ -1900,10 +2193,12 @@ class SettingsDialog(QDialog):
     def _set(self, key, value):
         self.s[key] = value
         self.settingsChanged.emit({key: value})
+        self._refresh_apply_state()
 
     def _set_nested(self, parent_key, key, value):
         self.s.setdefault(parent_key, {})[key] = value
         self.settingsChanged.emit({parent_key: dict(self.s[parent_key])})
+        self._refresh_apply_state()
 
     def _pick_audio_mode(self, music_mode: bool):
         music = bool(music_mode)
@@ -1927,10 +2222,12 @@ class SettingsDialog(QDialog):
 
     def _refresh_apply_state(self):
         pending = bool(self._pending_restart_keys)
+        dirty = pending or self._has_any_changes()
         self.restart_notice.setText("App will restart to apply changes")
         self.restart_notice.setVisible(pending)
         self.apply_btn.setText("Apply && Restart" if pending else "Apply && Close")
-        self.apply_btn.setEnabled(True)
+        self.apply_btn.setVisible(dirty)
+        self.apply_btn.setEnabled(dirty)
 
     def _on_apply_clicked(self):
         self._applied_on_accept = True
@@ -1940,9 +2237,13 @@ class SettingsDialog(QDialog):
                 val = self.s.get(k)
                 payload[k] = copy.deepcopy(val)
             self._initial_restart_snapshot = self._extract_restart_snapshot(self.s)
+            self._initial_settings_snapshot = self._extract_full_snapshot(self.s)
             self._pending_restart_keys.clear()
             self._refresh_apply_state()
             self.applyRestartRequested.emit(payload)
+        else:
+            self._initial_settings_snapshot = self._extract_full_snapshot(self.s)
+            self._refresh_apply_state()
         self.accept()
 
     def _commit_restart_changes(self):
@@ -1951,6 +2252,7 @@ class SettingsDialog(QDialog):
             return
         payload = {k: copy.deepcopy(self.s.get(k)) for k in list(self._pending_restart_keys)}
         self._initial_restart_snapshot = self._extract_restart_snapshot(self.s)
+        self._initial_settings_snapshot = self._extract_full_snapshot(self.s)
         self._pending_restart_keys.clear()
         self._refresh_apply_state()
         self.applyRestartRequested.emit(payload)
@@ -1971,12 +2273,56 @@ class SettingsDialog(QDialog):
         if self._tutorial is not None and self._tutorial.isVisible():
             self._tutorial.reposition()
 
+    def _on_cc_position_preset(self, value: str):
+        self.s["cc_position"] = str(value)
+        self.s["cc_custom_pos"] = False
+        self.s["cc_x"] = None
+        self.s["cc_y"] = None
+        self.settingsChanged.emit({
+            "cc_position": self.s["cc_position"],
+            "cc_custom_pos": False,
+            "cc_x": None,
+            "cc_y": None,
+        })
+        self._refresh_apply_state()
+
+    def _on_cc_move_toggled(self, checked: bool):
+        on = bool(checked)
+        self.cc_move_btn.setText("Lock CC Position" if on else "Move CC Box")
+        if on and not self.s.get("cc_enabled", False):
+            self.s["cc_enabled"] = True
+            self.settingsChanged.emit({"cc_enabled": True})
+            self._refresh_apply_state()
+        self.ccDragModeChanged.emit(on)
+
+    def _on_cc_reset_position(self):
+        self.s["cc_custom_pos"] = False
+        self.s["cc_x"] = None
+        self.s["cc_y"] = None
+        self.settingsChanged.emit({"cc_custom_pos": False, "cc_x": None, "cc_y": None})
+        self.ccResetPositionRequested.emit()
+        self._refresh_apply_state()
+
+    def _relock_cc_drag(self):
+        if hasattr(self, "cc_move_btn") and self.cc_move_btn.isChecked():
+            self.cc_move_btn.blockSignals(True)
+            self.cc_move_btn.setChecked(False)
+            self.cc_move_btn.setText("Move CC Box")
+            self.cc_move_btn.blockSignals(False)
+        self.ccDragModeChanged.emit(False)
+
+    def accept(self):
+        self._relock_cc_drag()
+        super().accept()
+
     def reject(self):
+        self._relock_cc_drag()
         self._cancel_update_worker()
         super().reject()
 
     def closeEvent(self, event):
         # Closing via X/Esc without clicking Apply leaves staged restart edits uncommitted.
+        self._relock_cc_drag()
         self._cancel_update_worker()
         super().closeEvent(event)
 
@@ -2088,9 +2434,10 @@ class SettingsDialog(QDialog):
                 "before_step": _tab(4),
             },
             {
-                "title": "Apply & Restart",
+                "title": "Close & Apply",
                 "description": (
-                    "Live controls save automatically. Settings that need a reload switch this button to Apply & Restart and relaunch Pravda for you automatically."
+                    "Only Close shows until you change a setting. Live edits reveal Apply & Close; "
+                    "settings that need a reload switch it to Apply & Restart and relaunch Pravda automatically."
                 ),
                 "target": lambda: self.footer_bar,
             },
@@ -2116,6 +2463,7 @@ class SettingsDialog(QDialog):
         apply_theme(self.s, name)
         self._apply_dialog_style()
         self.settingsChanged.emit({k: self.s[k] for k in THEMES[name]} | {"theme": name})
+        self._refresh_apply_state()
 
     def show_hotkey_error(self, text: str):
         self.hotkey_status.setText(text)

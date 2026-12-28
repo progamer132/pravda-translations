@@ -66,13 +66,14 @@ class TestUiScaleClamp(unittest.TestCase):
 class TestRelaunchCommand(unittest.TestCase):
     def test_build_relaunch_command_frozen_and_dev(self):
         self.assertEqual(
-            pravda_app.build_relaunch_command(True, r"C:\Apps\Pravda Translations.exe", r"C:\dev\app.py", ["--reset-scale", "--foo"]),
-            [r"C:\Apps\Pravda Translations.exe", "--foo"],
+            pravda_app.build_relaunch_command(True, r"C:\Apps\Pravda Translations.exe", r"C:\dev\app.py", ["--reset-scale", "--relaunch", "--foo"]),
+            [r"C:\Apps\Pravda Translations.exe", "--foo", "--relaunch"],
         )
         cmd = pravda_app.build_relaunch_command(False, r"C:\Python\python.exe", r"C:\dev\app.py", ["--reset-scale"])
         self.assertEqual(cmd[0], r"C:\Python\python.exe")
         self.assertTrue(cmd[1].endswith("app.py"))
-        self.assertEqual(len(cmd), 2)
+        self.assertEqual(cmd[2], "--relaunch")
+        self.assertEqual(len(cmd), 3)
 
     def test_build_relaunch_env_strips_qt_scale_factor(self):
         env = pravda_app.build_relaunch_env({"PATH": "C:\\bin", "QT_SCALE_FACTOR": "1.25", "FOO": "bar"})
@@ -134,25 +135,29 @@ class TestSettingsDialogV22(unittest.TestCase):
         cfg = {**config.DEFAULT_SETTINGS, "has_seen_settings_tutorial": True, "ui_scale": 1.0}
         dlg = SettingsDialog(cfg)
         self.assertIn("ui_scale", dlg.RESTART_KEYS)
-        self.assertEqual(dlg.apply_btn.text(), "Apply && Close")
+        self.assertTrue(dlg.apply_btn.isHidden())
+        self.assertEqual(dlg.close_btn.text(), "Close")
         self.assertTrue(dlg.restart_notice.isHidden())
 
         idx_125 = dlg.ui_scale_combo.findData(1.25)
         dlg.ui_scale_combo.setCurrentIndex(idx_125)
+        self.assertFalse(dlg.apply_btn.isHidden())
         self.assertEqual(dlg.apply_btn.text(), "Apply && Restart")
         self.assertFalse(dlg.restart_notice.isHidden())
         self.assertEqual(dlg.restart_notice.text(), "App will restart to apply changes")
         self.assertNotIn("cc_width", dlg.RESTART_KEYS)
         self.assertNotIn("cc_height", dlg.RESTART_KEYS)
         self.assertNotIn("cc_font_size", dlg.RESTART_KEYS)
-        # Adjusting live CC sliders leaves primary button as Apply && Close
+        # Reverting ui_scale hides Apply button again
         idx_100 = dlg.ui_scale_combo.findData(1.0)
         dlg.ui_scale_combo.setCurrentIndex(idx_100)
-        self.assertEqual(dlg.apply_btn.text(), "Apply && Close")
+        self.assertTrue(dlg.apply_btn.isHidden())
         self.assertTrue(dlg.restart_notice.isHidden())
+        # Adjusting live CC sliders reveals "Apply && Close" without restart notice
         dlg.cc_width_slider.setValue(45)
         dlg.cc_height_slider.setValue(30)
         dlg.cc_font_slider.setValue(26)
+        self.assertFalse(dlg.apply_btn.isHidden())
         self.assertEqual(dlg.apply_btn.text(), "Apply && Close")
         self.assertTrue(dlg.restart_notice.isHidden())
         dlg.close()
@@ -271,7 +276,7 @@ class TestSettingsNoWheel(unittest.TestCase):
                 self.assertFalse(accepted, f"SpinBox {sp} accepted wheelEvent")
                 self.assertEqual(sp.value(), before)
 
-            self.assertEqual(dlg.apply_btn.text(), "Apply && Close")
+            self.assertTrue(dlg.apply_btn.isHidden())
             self.assertTrue(dlg.restart_notice.isHidden())
         finally:
             dlg.close()

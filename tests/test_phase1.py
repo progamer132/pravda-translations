@@ -105,30 +105,33 @@ class TestSettingsDialogStaging(unittest.TestCase):
         dlg.settingsChanged.connect(live_events.append)
         dlg.applyRestartRequested.connect(restart_events.append)
 
-        # Initial clean state: "Apply && Close" (renders literal "&") with notice hidden
-        self.assertEqual(dlg.apply_btn.text(), "Apply && Close")
+        # Initial clean state: only "Close" is visible; Apply button and notice stay hidden
+        self.assertTrue(dlg.apply_btn.isHidden())
+        self.assertFalse(dlg.close_btn.isHidden())
+        self.assertEqual(dlg.close_btn.text(), "Close")
         self.assertTrue(dlg.restart_notice.isHidden())
 
-        # Changing a restart key flips button to "Apply" and shows notice
+        # Changing a restart key shows "Apply && Restart" and notice
         dlg._stage_nested("api_keys", "openai", "sk-test")
         dlg._stage_nested("api_keys", "openai", "sk-test-123")
         self.assertEqual(live_events, [])
         self.assertEqual(restart_events, [])
+        self.assertFalse(dlg.apply_btn.isHidden())
         self.assertEqual(dlg.apply_btn.text(), "Apply && Restart")
         self.assertFalse(dlg.restart_notice.isHidden())
         self.assertEqual(dlg.restart_notice.text(), "App will restart to apply changes")
 
-        # Reverting restores "Apply && Close" and hides notice
+        # Reverting hides Apply button and notice again
         dlg._stage_nested("api_keys", "openai", "")
-        self.assertEqual(dlg.apply_btn.text(), "Apply && Close")
+        self.assertTrue(dlg.apply_btn.isHidden())
         self.assertTrue(dlg.restart_notice.isHidden())
 
-        # Changing again and clicking Apply emits save payload without forcing restart
+        # Changing again and clicking Apply emits save payload and resets dirty state
         dlg._stage_nested("api_keys", "openai", "sk-final")
         dlg._on_apply_clicked()
         self.assertEqual(len(restart_events), 1)
         self.assertEqual(restart_events[0]["api_keys"]["openai"], "sk-final")
-        self.assertEqual(dlg.apply_btn.text(), "Apply && Close")
+        self.assertTrue(dlg.apply_btn.isHidden())
         self.assertTrue(dlg.restart_notice.isHidden())
 
 

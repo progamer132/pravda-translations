@@ -1,4 +1,4 @@
-PRAVDA TRANSLATIONS v2.2.3 - QUICK START GUIDE
+PRAVDA TRANSLATIONS v2.3.5 - QUICK START GUIDE
 ===============================================
 
 Welcome! Here is how to install and start using Pravda Translations.
@@ -49,7 +49,11 @@ THE BASICS
 - Floating Closed Captions (CC): Click the "CC" button right below the
   speaker icon on the left bar to show a click-through subtitle bar on
   your main screen. Adjust box width, height, text size, and position live
-  under Settings -> Appearance -> Closed Captions.
+  under Settings -> Appearance -> Closed Captions, or click "Move CC Box" to
+  drag it anywhere on screen and lock it back in place ("Reset Position"
+  snaps it back to Bottom/Top center).
 - Settings tabs: Appearance, Translation, Voice, Hotkeys, and Advanced.
-- Check for Updates: Click "Check for Updates" in the top-right corner of
-  Settings to see if a newer version is available on GitHub.
+- Updates & single window: Pravda checks quietly for new GitHub releases on
+  startup and shows a clickable banner when an update is ready (or click
+  "Check for Updates" in Settings). Launching the Desktop icon again brings
+  your already-open window to the front instead of opening a duplicate.

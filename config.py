@@ -12,7 +12,7 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-APP_VERSION = "2.2.3"
+APP_VERSION = "2.3.5"
 GITHUB_REPO = "progamer132/pravda-translations"
 RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
 
@@ -62,6 +62,19 @@ def clamp_cc_height(value) -> int:
     if not math.isfinite(num):
         return CC_HEIGHT_DEFAULT
     return int(max(CC_HEIGHT_MIN, min(CC_HEIGHT_MAX, round(num))))
+
+
+def parse_optional_int(value):
+    """Returns int for finite numeric values (excluding bool), or None otherwise."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return int(round(num))
 
 
 def clamp_ui_scale(value) -> float:
@@ -212,6 +225,9 @@ DEFAULT_SETTINGS = {
     "cc_font_size": 22,
     "cc_width": 760,
     "cc_height": 96,
+    "cc_custom_pos": False,
+    "cc_x": None,
+    "cc_y": None,
     # "auto" = large-v3-turbo on a CUDA GPU, small on CPU-only machines
     "whisper_model": "auto",
     "beam_size": 2,
