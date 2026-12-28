@@ -12,7 +12,7 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.2.3"
 GITHUB_REPO = "progamer132/pravda-translations"
 RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
 

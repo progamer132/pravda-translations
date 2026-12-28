@@ -1,4 +1,4 @@
-PRAVDA TRANSLATIONS v2.2.0 - QUICK START GUIDE
+PRAVDA TRANSLATIONS v2.2.3 - QUICK START GUIDE
 ===============================================
 
 Welcome! Here is how to install and start using Pravda Translations.
