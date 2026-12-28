@@ -135,10 +135,41 @@ class TestStreamingResampler(unittest.TestCase):
 
 
 class TestMultiPidDedupAndMixing(unittest.TestCase):
-    def test_primary_pid_selected_to_avoid_duplicate_tree_capture(self):
+    def test_independent_roots_selected_to_avoid_echo_and_missed_siblings(self):
+        # Non-existent PIDs are preserved as independent candidates (no blind [:1] truncation).
         cap = ProcessLoopbackCapture([1111, 2222, 3333], AudioPacketQueue(), app_name="Discord.exe")
-        self.assertEqual(cap.selected_pids, [1111])
+        self.assertEqual(cap.selected_pids, [1111, 2222, 3333])
         self.assertEqual(cap._fallback_pids, [1111, 2222, 3333])
+
+        # Real-shaped tree: explorer(100) -> Discord(18268) -> [16796, 14496]
+        # and a separate subtree: explorer(100) -> Discord(20000) -> [20001]
+        class FakeProc:
+            def __init__(self, pid, name, ppid=None, pmap=None):
+                self.pid = pid
+                self._name = name
+                self._ppid = ppid
+                self._pmap = pmap or {}
+
+            def name(self):
+                return self._name
+
+            def parent(self):
+                return self._pmap.get(self._ppid)
+
+        procs = {}
+        procs[100] = FakeProc(100, "explorer.exe", None, procs)
+        procs[18268] = FakeProc(18268, "Discord.exe", 100, procs)
+        procs[16796] = FakeProc(16796, "Discord.exe", 18268, procs)
+        procs[14496] = FakeProc(14496, "Discord.exe", 18268, procs)
+        procs[20000] = FakeProc(20000, "Discord.exe", 100, procs)
+        procs[20001] = FakeProc(20001, "Discord.exe", 20000, procs)
+
+        from unittest.mock import patch
+        with patch("app_audio_capture.psutil.Process", side_effect=lambda p: procs[p]):
+            cap_tree = ProcessLoopbackCapture([16796, 14496, 18268], AudioPacketQueue(), app_name="Discord.exe")
+            self.assertEqual(cap_tree.selected_pids, [18268])
+            cap_split = ProcessLoopbackCapture([16796, 20001], AudioPacketQueue(), app_name="Discord.exe")
+            self.assertEqual(cap_split.selected_pids, [18268, 20000])
 
     def test_pads_without_truncating_and_soft_clips(self):
         a = np.full(10, 0.8, dtype=np.float32)

@@ -83,8 +83,8 @@ def get_active_audio_apps():
 
     def _entry(name):
         return apps.setdefault(name, {
-            "name": name, "pids": set(), "active": False,
-            "has_audio": False, "title": "", "exe": ""
+            "name": name, "active_pids": set(), "audio_pids": set(), "window_pids": set(),
+            "active": False, "has_audio": False, "title": "", "exe": "",
         })
 
     try:
@@ -98,10 +98,11 @@ def get_active_audio_apps():
                     continue
                 name = proc.name()
                 entry = _entry(name)
-                entry["pids"].add(pid)
+                entry["audio_pids"].add(pid)
                 entry["has_audio"] = True
                 if session.State == 1:   # 1 = Active (playing right now)
                     entry["active"] = True
+                    entry["active_pids"].add(pid)
             except Exception:
                 continue
     except Exception as e:
@@ -117,7 +118,7 @@ def get_active_audio_apps():
         except Exception:
             continue
         entry = _entry(name)
-        entry["pids"].add(pid)
+        entry["window_pids"].add(pid)
         if not entry["title"]:
             entry["title"] = title
         if not entry["exe"]:
@@ -128,13 +129,17 @@ def get_active_audio_apps():
 
     result = []
     for name, data in apps.items():
-        pids = sorted(data["pids"])
+        active_pids = sorted(data["active_pids"])
+        audio_only_pids = sorted(data["audio_pids"] - data["active_pids"])
+        window_only_pids = sorted(data["window_pids"] - data["audio_pids"])
+        pids = active_pids + audio_only_pids + window_only_pids
         if not pids:
             continue
         tag = "Playing" if data["active"] else ("Audio" if data["has_audio"] else "Window")
         result.append({
             "name": name,
             "pids": pids,
+            "audio_pids": active_pids + audio_only_pids,
             "active": data["active"],
             "has_audio": data["has_audio"],
             "title": data["title"],
@@ -145,6 +150,156 @@ def get_active_audio_apps():
     rank = lambda x: (0 if x["active"] else 1 if x["has_audio"] else 2, x["name"].lower())
     result.sort(key=rank)
     return result
+
+
+def _all_ancestors(pid: int) -> set[int]:
+    """Returns strict ancestor PIDs for pid (cycle-safe, excluding 0/4)."""
+    ancestors = set()
+    seen = {pid}
+    try:
+        cur = psutil.Process(pid)
+    except Exception:
+        return ancestors
+    while True:
+        try:
+            parent = cur.parent()
+        except Exception:
+            break
+        if parent is None:
+            break
+        ppid = parent.pid
+        if ppid in (0, 4) or ppid in seen:
+            break
+        seen.add(ppid)
+        ancestors.add(ppid)
+        cur = parent
+    return ancestors
+
+
+def _top_same_name_ancestor(pid: int, target_lower: str | None) -> int:
+    """
+    Walks parent() upward while parent matches target_lower (and is not 0/4/own_pid).
+    Returns the highest matching same-name ancestor PID, or pid itself.
+    """
+    if not target_lower:
+        return pid
+    own_pid = os.getpid()
+    seen = {pid}
+    top = pid
+    try:
+        cur = psutil.Process(pid)
+    except Exception:
+        return pid
+    while True:
+        try:
+            parent = cur.parent()
+        except Exception:
+            break
+        if parent is None:
+            break
+        ppid = parent.pid
+        if ppid in (0, 4, own_pid) or ppid in seen:
+            break
+        try:
+            pname = (parent.name() or "").lower()
+        except Exception:
+            break
+        if pname != target_lower:
+            break
+        seen.add(ppid)
+        top = ppid
+        cur = parent
+    return top
+
+
+def _is_covered_by(pid: int, root_pids: set[int]) -> bool:
+    """True when pid equals or descends from any PID in root_pids."""
+    if not root_pids:
+        return False
+    if pid in root_pids:
+        return True
+    return bool(_all_ancestors(pid) & root_pids)
+
+
+def _select_independent_roots(pids: list[int], app_name: str | None = None) -> list[int]:
+    """
+    Prunes candidate PIDs to independent top-most process-tree roots so WASAPI
+    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE captures every audio subtree
+    exactly once (zero parent+child echo, zero missed sibling subtrees).
+
+    - When app_name is provided, each candidate walks up to its top-most same-name
+      ancestor (e.g., Discord's sibling renderer + AudioService both collapse to the
+      main Discord.exe root PID, without climbing into explorer.exe/Steam.exe).
+    - Separate subtrees that do not share a same-name ancestor remain as distinct roots.
+    - Non-existent/inaccessible PIDs are preserved without raising.
+    """
+    own_pid = os.getpid()
+    unique = [int(p) for p in dict.fromkeys(pids) if p not in (0, 4, own_pid)]
+    if not unique:
+        return []
+
+    target_lower = app_name.lower() if app_name else None
+    promoted = []
+    for pid in unique:
+        root = _top_same_name_ancestor(pid, target_lower) if target_lower else pid
+        if root not in promoted:
+            promoted.append(root)
+
+    if len(promoted) <= 1:
+        return promoted
+
+    # Remove any candidate that is already a descendant of another candidate root.
+    ancestor_map = {pid: _all_ancestors(pid) for pid in promoted}
+    promoted_set = set(promoted)
+    roots = [pid for pid in promoted if not (ancestor_map[pid] & (promoted_set - {pid}))]
+    return roots or promoted
+
+
+def _discover_audio_session_pids(app_name: str) -> tuple[list[int], list[int]]:
+    """
+    Queries Windows audio sessions matching app_name.
+    Returns (active_pids, all_audio_pids), both sorted and excluding 0/4/own_pid.
+    Initializes COM on worker threads when needed so GetAllSessions() succeeds.
+    """
+    if not app_name:
+        return ([], [])
+    target = app_name.lower()
+    own_pid = os.getpid()
+    active_pids = set()
+    all_pids = set()
+    com_inited = False
+    try:
+        try:
+            import comtypes
+            comtypes.CoInitialize()
+            com_inited = True
+        except Exception:
+            pass
+        for session in AudioUtilities.GetAllSessions():
+            proc = session.Process
+            if not proc:
+                continue
+            try:
+                pid = proc.pid
+                if pid in (0, 4, own_pid):
+                    continue
+                if (proc.name() or "").lower() != target:
+                    continue
+                all_pids.add(pid)
+                if session.State == 1:
+                    active_pids.add(pid)
+            except Exception:
+                continue
+    except Exception as e:
+        logger.debug("Audio session discovery warning (%s): %s", app_name, e)
+    finally:
+        if com_inited:
+            try:
+                import comtypes
+                comtypes.CoUninitialize()
+            except Exception:
+                pass
+    return (sorted(active_pids), sorted(all_pids))
 
 
 def _discover_pids_for_name(app_name: str) -> list[int]:
@@ -187,10 +342,13 @@ class ProcessLoopbackCapture(threading.Thread):
         error_callback=None,
     ):
         super().__init__(daemon=True)
-        # Attach to the primary audio-session PID first to avoid duplicate process-tree loopback echo.
-        self.selected_pids = list(dict.fromkeys(selected_pids))[:1] if len(selected_pids) > 1 else list(selected_pids)
         self._fallback_pids = list(dict.fromkeys(selected_pids))
         self.app_name = app_name
+        self.selected_pids = _select_independent_roots(self._fallback_pids, app_name=app_name)
+        logger.info(
+            "App capture init (%s): discovered PIDs=%s -> independent root(s)=%s",
+            self.app_name or "unknown", self._fallback_pids, self.selected_pids,
+        )
         self.audio_queue = audio_queue
         self.status_callback = status_callback
         self.level_callback = level_callback
@@ -332,21 +490,91 @@ class ProcessLoopbackCapture(threading.Thread):
 
     def _refresh_pids(self) -> None:
         """
-        Detaches exited PIDs. Only attaches a replacement PID when NO tap is active
-        (so WASAPI process-tree loopback never double-captures the same app audio).
+        Detaches exited PIDs and attaches any newly spawned or uncovered audio-session
+        subtrees for self.app_name without creating overlapping parent+child taps.
         """
         with self.lock:
             current_pids = list(self.taps.keys())
         for pid in current_pids:
             if not psutil.pid_exists(pid):
                 self.detach_pid(pid)
+
+        if not self.app_name:
+            return
+
+        active_audio, all_audio = _discover_audio_session_pids(self.app_name)
+        ordered_audio = active_audio + [p for p in all_audio if p not in active_audio]
+
         with self.lock:
-            still_attached = len(self.taps) > 0
-        if not still_attached and self.app_name:
-            candidates = _discover_pids_for_name(self.app_name)
-            for pid in candidates:
-                if self.attach_pid(pid):
-                    break
+            attached_set = set(self.taps.keys())
+
+        if not attached_set:
+            candidates = ordered_audio or _discover_pids_for_name(self.app_name)
+            roots = _select_independent_roots(candidates, app_name=self.app_name)
+            if roots:
+                logger.info(
+                    "No active tap for %s; discovered PIDs=%s (active audio=%s) -> attaching root(s)=%s",
+                    self.app_name, candidates, active_audio, roots,
+                )
+            for root in roots:
+                with self.lock:
+                    if _is_covered_by(root, set(self.taps.keys())):
+                        continue
+                self.attach_pid(root)
+            return
+
+        if not ordered_audio:
+            return
+
+        uncovered = [p for p in ordered_audio if not _is_covered_by(p, attached_set)]
+        if not uncovered:
+            return
+
+        uncovered_active = [p for p in uncovered if p in active_audio]
+        new_roots = _select_independent_roots(uncovered, app_name=self.app_name)
+        logger.info(
+            "Uncovered %s audio session(s) detected: %s (active=%s) while attached=%s -> target root(s)=%s",
+            self.app_name, uncovered, uncovered_active, sorted(attached_set), new_roots,
+        )
+
+        for new_root in new_roots:
+            with self.lock:
+                attached_set = set(self.taps.keys())
+            if _is_covered_by(new_root, attached_set):
+                continue
+
+            # If promoting to a shared same-name ancestor covers existing child tap(s),
+            # detach those child tap(s) first so parent+child never echo each other.
+            covered_existing = [old for old in sorted(attached_set) if old != new_root and _is_covered_by(old, {new_root})]
+            if covered_existing:
+                for old in covered_existing:
+                    self.detach_pid(old)
+                if self.attach_pid(new_root):
+                    logger.info(
+                        "Promoted %s tap(s) %s -> common root PID %s to cover audio session(s) %s",
+                        self.app_name, covered_existing, new_root, uncovered,
+                    )
+                    continue
+                # Promotion failed: restore detached taps and attach uncovered leaf PIDs directly.
+                for old in covered_existing:
+                    self.attach_pid(old)
+                for leaf in uncovered:
+                    if not _is_covered_by(leaf, {new_root}):
+                        continue
+                    with self.lock:
+                        already_covered = _is_covered_by(leaf, set(self.taps.keys()))
+                    if not already_covered and self.attach_pid(leaf):
+                        logger.info(
+                            "Attached %s uncovered leaf audio session PID %s directly",
+                            self.app_name, leaf,
+                        )
+                continue
+
+            if self.attach_pid(new_root):
+                logger.info(
+                    "Attached new %s audio-session subtree root PID %s (covering %s)",
+                    self.app_name, new_root, uncovered,
+                )
 
     def run(self):
         if not PROCTAP_AVAILABLE:
@@ -364,12 +592,28 @@ class ProcessLoopbackCapture(threading.Thread):
         self.running = True
 
         for pid in self.selected_pids:
+            with self.lock:
+                if _is_covered_by(pid, set(self.taps.keys())):
+                    continue
             self.attach_pid(pid)
 
         if not self.taps:
             for pid in self._fallback_pids:
-                if pid not in self.selected_pids and self.attach_pid(pid):
+                if pid in self.selected_pids:
+                    continue
+                with self.lock:
+                    if _is_covered_by(pid, set(self.taps.keys())):
+                        continue
+                if self.attach_pid(pid):
                     break
+
+        with self.lock:
+            attached_now = sorted(self.taps.keys())
+        if attached_now:
+            logger.info(
+                "Capture started for %s with independent root tap(s): %s",
+                self.app_name or self.selected_pids, attached_now,
+            )
 
         if not self.taps:
             if self.status_callback:
