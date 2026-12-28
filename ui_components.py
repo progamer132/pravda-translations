@@ -818,11 +818,45 @@ class _Chip(QPushButton):
         self.setObjectName("themeChip")
 
 
+class _NoWheelComboBox(QComboBox):
+    """ComboBox that ignores mouse-wheel events when closed so scrolling never changes values."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
+class _NoWheelSlider(QSlider):
+    """Slider that ignores mouse-wheel events so scrolling never nudges settings accidentally."""
+
+    def __init__(self, orientation, parent=None):
+        super().__init__(orientation, parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
+class _NoWheelSpinBox(QSpinBox):
+    """SpinBox that ignores mouse-wheel events so scrolling never changes numbers accidentally."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
 class CaptionOverlayWindow(QWidget):
     """
-    Fixed-size floating click-through Closed Caption (CC) subtitle bar anchored to the
-    primary display. Uses a clean uniform rounded hairline border (no left accent bar)
-    and never resizes on incoming captions. Re-applies
+    Persistent fixed-size floating click-through Closed Caption (CC) subtitle bar anchored
+    to the primary display (parent=None so minimizing or unfocusing the main window never
+    hides it). Uses a clean uniform rounded hairline border (no left accent bar), never
+    resizes on incoming captions, and stays visible until CC is toggled OFF. Re-applies
     WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED on every show.
     """
 
@@ -830,7 +864,6 @@ class CaptionOverlayWindow(QWidget):
     WS_EX_TRANSPARENT = 0x00000020
     WS_EX_LAYERED = 0x00080000
     WS_EX_NOACTIVATE = 0x08000000
-    IDLE_HIDE_MS = 6000
     PAD_X = 20
     PAD_Y = 8
 
@@ -887,20 +920,6 @@ class CaptionOverlayWindow(QWidget):
         lay.addWidget(self.trans_lbl, 1)
 
         outer.addWidget(self.pill)
-
-        self._effect = QGraphicsOpacityEffect(self.pill)
-        self._effect.setOpacity(1.0)
-        self.pill.setGraphicsEffect(self._effect)
-
-        self._fade_timer = QTimer(self)
-        self._fade_timer.setSingleShot(True)
-        self._fade_timer.setInterval(self.IDLE_HIDE_MS)
-        self._fade_timer.timeout.connect(self._fade_out)
-
-        self._anim = QPropertyAnimation(self._effect, b"opacity", self)
-        self._anim.setDuration(280)
-        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._anim.finished.connect(self._on_anim_finished)
 
         self._hook_primary_screen()
         self.apply_theme(settings)
@@ -1030,11 +1049,39 @@ class CaptionOverlayWindow(QWidget):
         self._apply_geometry()
         if self._trans_text:
             self._render_caption_labels()
+        else:
+            self._render_idle_state()
+
+    def _render_idle_state(self):
+        orig_fm = QFontMetrics(self.orig_lbl.font())
+        self.orig_lbl.setFixedHeight(orig_fm.height() + 4)
+        self.orig_lbl.setText("Closed captions active")
+        self.orig_lbl.show()
+        self.trans_lbl.setText("")
+
+    def _ensure_shown(self):
+        if not self.isVisible():
+            self._apply_geometry()
+            self.show()
+        self._apply_win32_styles()
+        self.raise_()
 
     def set_enabled(self, enabled: bool):
         self._enabled = bool(enabled)
-        if not self._enabled:
-            self.clear()
+        if self._enabled:
+            if self._trans_text:
+                self._render_caption_labels()
+            else:
+                self._render_idle_state()
+            self._ensure_shown()
+        else:
+            self._orig_text = ""
+            self._trans_text = ""
+            self.orig_lbl.setText("")
+            self.trans_lbl.setText("")
+            self.orig_lbl.hide()
+            if self.isVisible():
+                self.hide()
 
     def is_enabled(self) -> bool:
         return self._enabled
@@ -1049,28 +1096,20 @@ class CaptionOverlayWindow(QWidget):
         self._trans_text = trans
         self._orig_text = orig
         self._render_caption_labels()
-
-        self._fade_timer.stop()
-        self._anim.stop()
-        self._effect.setOpacity(1.0)
-        if not self.isVisible():
-            self._apply_geometry()
-            self.show()
-        self._apply_win32_styles()
-        self.raise_()
-        self._fade_timer.start(self.IDLE_HIDE_MS)
+        self._ensure_shown()
 
     def clear(self):
-        self._fade_timer.stop()
-        self._anim.stop()
         self._orig_text = ""
         self._trans_text = ""
-        self.orig_lbl.setText("")
-        self.trans_lbl.setText("")
-        self.orig_lbl.hide()
-        self._effect.setOpacity(0.0)
-        if self.isVisible():
-            self.hide()
+        if self._enabled:
+            self._render_idle_state()
+            self._ensure_shown()
+        else:
+            self.orig_lbl.setText("")
+            self.trans_lbl.setText("")
+            self.orig_lbl.hide()
+            if self.isVisible():
+                self.hide()
 
     def _apply_geometry(self):
         scr = QGuiApplication.primaryScreen()
@@ -1085,16 +1124,6 @@ class CaptionOverlayWindow(QWidget):
         else:
             y = avail.y() + avail.height() - h - 48
         self.move(x, y)
-
-    def _fade_out(self):
-        self._anim.stop()
-        self._anim.setStartValue(float(self._effect.opacity()))
-        self._anim.setEndValue(0.0)
-        self._anim.start()
-
-    def _on_anim_finished(self):
-        if self._effect.opacity() <= 0.01:
-            self.hide()
 
 
 class SettingsDialog(QDialog):
@@ -1679,7 +1708,7 @@ class SettingsDialog(QDialog):
         hist_row = QHBoxLayout()
         hist_row.addWidget(QLabel("Keep last N chats", c_right))
         hist_row.addStretch(1)
-        spin = QSpinBox(c_right)
+        spin = _NoWheelSpinBox(c_right)
         spin.setRange(0, 500)
         spin.setSpecialValueText("Infinite")
         spin.setValue(max(0, int(self.s.get("history_limit", 20) or 0)))
@@ -1820,7 +1849,7 @@ class SettingsDialog(QDialog):
         value_lbl.setObjectName("muted")
         value_lbl.setFixedWidth(54)
         value_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        slider = QSlider(Qt.Orientation.Horizontal, host)
+        slider = _NoWheelSlider(Qt.Orientation.Horizontal, host)
         slider.setRange(lo, hi)
         slider.setValue(value)
         slider.setFixedWidth(slider_width)
@@ -1839,7 +1868,7 @@ class SettingsDialog(QDialog):
         row = QHBoxLayout()
         row.addWidget(QLabel(label, host))
         row.addStretch(1)
-        combo = QComboBox(host)
+        combo = _NoWheelComboBox(host)
         combo.setFixedWidth(fixed_width if fixed_width is not None else max(min_width, 215))
         for value, text in options:
             combo.addItem(text, value)

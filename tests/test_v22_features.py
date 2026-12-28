@@ -22,7 +22,9 @@ if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
 import requests
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtCore import QPoint, QPointF, Qt
+from PyQt6.QtGui import QWheelEvent
+from PyQt6.QtWidgets import QApplication, QComboBox, QSlider, QSpinBox
 
 import config
 import updater
@@ -220,29 +222,96 @@ class TestSettingsDialogV22(unittest.TestCase):
         dlg.close()
 
 
+class TestSettingsNoWheel(unittest.TestCase):
+    def test_wheel_events_never_change_any_setting_control(self):
+        cfg = {**config.DEFAULT_SETTINGS, "has_seen_settings_tutorial": True, "ui_scale": 1.0}
+        dlg = SettingsDialog(cfg)
+        try:
+            dlg.show()
+            combos = dlg.findChildren(QComboBox)
+            sliders = dlg.findChildren(QSlider)
+            spins = dlg.findChildren(QSpinBox)
+            self.assertGreater(len(combos), 0)
+            self.assertGreater(len(sliders), 0)
+            self.assertGreater(len(spins), 0)
+
+            def send_wheel(widget, delta_y: int):
+                pos = QPointF(widget.rect().center())
+                ev = QWheelEvent(
+                    pos,
+                    QPointF(widget.mapToGlobal(widget.rect().center())),
+                    QPoint(0, 0),
+                    QPoint(0, delta_y),
+                    Qt.MouseButton.NoButton,
+                    Qt.KeyboardModifier.NoModifier,
+                    Qt.ScrollPhase.NoScrollPhase,
+                    False,
+                )
+                QApplication.sendEvent(widget, ev)
+                return ev.isAccepted()
+
+            for c in combos:
+                before = c.currentIndex()
+                accepted = send_wheel(c, 120)
+                send_wheel(c, -120)
+                self.assertFalse(accepted, f"ComboBox {c} accepted wheelEvent")
+                self.assertEqual(c.currentIndex(), before)
+
+            for s in sliders:
+                before = s.value()
+                accepted = send_wheel(s, 120)
+                send_wheel(s, -120)
+                self.assertFalse(accepted, f"Slider {s} accepted wheelEvent")
+                self.assertEqual(s.value(), before)
+
+            for sp in spins:
+                before = sp.value()
+                accepted = send_wheel(sp, 120)
+                send_wheel(sp, -120)
+                self.assertFalse(accepted, f"SpinBox {sp} accepted wheelEvent")
+                self.assertEqual(sp.value(), before)
+
+            self.assertEqual(dlg.apply_btn.text(), "Apply && Close")
+            self.assertTrue(dlg.restart_notice.isHidden())
+        finally:
+            dlg.close()
+
+
 class TestCaptionOverlayAndRailCC(unittest.TestCase):
-    def test_caption_overlay_enable_clear_and_win32_styles(self):
+    def test_caption_overlay_persistent_visible_and_win32_styles(self):
         cfg = {**config.DEFAULT_SETTINGS, "cc_position": "bottom", "cc_show_original": True, "cc_font_size": 24}
         ov = CaptionOverlayWindow(cfg)
         try:
+            self.assertIsNone(ov.parent())
+            self.assertFalse(hasattr(ov, "_fade_timer"))
+            self.assertFalse(hasattr(ov, "_anim"))
+            self.assertFalse(hasattr(ov, "IDLE_HIDE_MS"))
+
             ov.set_caption("Hello world", "Привет мир")
             self.assertFalse(ov.isVisible())  # disabled
 
-            ov.set_enabled(True)
             with patch.object(ov, "_apply_win32_styles") as mock_win32:
+                ov.set_enabled(True)
+                self.assertTrue(ov.isVisible())  # visible immediately even before speech arrives
+                self.assertEqual(ov.orig_lbl.text(), "Closed captions active")
+                self.assertGreaterEqual(mock_win32.call_count, 1)
+
                 ov.set_caption("Hello world", "Привет мир")
                 self.assertTrue(ov.isVisible())
                 self.assertEqual(ov.trans_lbl.text(), "Hello world")
                 self.assertFalse(ov.orig_lbl.isHidden())
-                self.assertGreaterEqual(mock_win32.call_count, 1)
 
-                # Clear simulates idle hide reset; next caption must re-apply Win32 styles!
+                # Clear resets text but keeps CC window visible while CC is enabled!
                 mock_win32.reset_mock()
                 ov.clear()
-                self.assertFalse(ov.isVisible())
-                ov.set_caption("Second line", "")
+                _QT_APP.processEvents()
                 self.assertTrue(ov.isVisible())
-                self.assertGreaterEqual(mock_win32.call_count, 1)
+                self.assertEqual(ov.trans_lbl.text(), "")
+                self.assertEqual(ov.orig_lbl.text(), "Closed captions active")
+
+                # Explicitly toggling OFF hides it
+                ov.set_enabled(False)
+                self.assertFalse(ov.isVisible())
         finally:
             ov.close()
 
@@ -294,17 +363,23 @@ class TestCaptionOverlayAndRailCC(unittest.TestCase):
             self.assertTrue(win.rail_cc.isChecked())
             self.assertTrue(win.caption_overlay.is_enabled())
 
-            # Subtitle credit must never appear on CC overlay
+            # Subtitle credit must never populate CC overlay
             win._on_orig(1, "Subtitles by RandomName", True)
             win._on_trans(1, "Subtitles by RandomName", True)
-            self.assertFalse(win.caption_overlay.isVisible())
+            self.assertTrue(win.caption_overlay.isVisible())
+            self.assertEqual(win.caption_overlay._trans_text, "")
 
-            # Real speech shows on CC and clears on _clear_chat()
+            # Real speech shows on CC; _clear_chat() clears text but keeps CC visible while ON
             win._on_orig(2, "Привет", True)
             win._on_trans(2, "Hello", True)
             self.assertTrue(win.caption_overlay.isVisible())
             self.assertEqual(win.caption_overlay.trans_lbl.text(), "Hello")
             win._clear_chat()
+            self.assertTrue(win.caption_overlay.isVisible())
+            self.assertEqual(win.caption_overlay.trans_lbl.text(), "")
+            # Toggling CC off hides it
+            win.rail_cc.setChecked(False)
+            win._toggle_cc()
             self.assertFalse(win.caption_overlay.isVisible())
         finally:
             win.close()
