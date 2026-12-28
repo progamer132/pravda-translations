@@ -2,7 +2,7 @@
 ; Compile via build_installer.bat or: ISCC.exe "installer\PravdaTranslations.iss"
 
 #define MyAppName "Pravda Translations"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "2.2.0"
 #define MyAppPublisher "Pravda Translations"
 #define MyAppExeName "Pravda Translations.exe"
 

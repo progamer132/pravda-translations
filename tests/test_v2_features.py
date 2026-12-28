@@ -165,20 +165,20 @@ class TestWindowFilterAndTutorial(unittest.TestCase):
                 win._launch_tutorial()
                 tut = win.tutorial
                 self.assertIsNotNone(tut)
-                self.assertEqual(len(tut._steps), 7)
+                self.assertEqual(len(tut._steps), 8)
                 self.assertEqual(tut.current_step_index, 0)
-                self.assertEqual(tut.step_lbl.text(), "STEP 1 OF 7")
+                self.assertEqual(tut.step_lbl.text(), "STEP 1 OF 8")
                 self.assertFalse(tut.back_btn.isEnabled())
 
-                # Walk all 7 steps
-                for idx in range(1, 7):
+                # Walk all 8 steps
+                for idx in range(1, 8):
                     tut.next_step()
                     self.assertEqual(tut.current_step_index, idx)
                 self.assertEqual(tut.next_btn.text(), "Get Started")
 
                 # Back button works
                 tut.prev_step()
-                self.assertEqual(tut.current_step_index, 5)
+                self.assertEqual(tut.current_step_index, 6)
                 tut.next_step()
 
                 # Finishing marks seen & restores picker page

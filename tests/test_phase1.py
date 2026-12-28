@@ -114,9 +114,9 @@ class TestSettingsDialogStaging(unittest.TestCase):
         dlg._stage_nested("api_keys", "openai", "sk-test-123")
         self.assertEqual(live_events, [])
         self.assertEqual(restart_events, [])
-        self.assertEqual(dlg.apply_btn.text(), "Apply")
+        self.assertEqual(dlg.apply_btn.text(), "Apply && Restart")
         self.assertFalse(dlg.restart_notice.isHidden())
-        self.assertEqual(dlg.restart_notice.text(), "Restart required to apply")
+        self.assertEqual(dlg.restart_notice.text(), "App will restart to apply changes")
 
         # Reverting restores "Apply && Close" and hides notice
         dlg._stage_nested("api_keys", "openai", "")

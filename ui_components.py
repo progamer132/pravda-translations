@@ -11,8 +11,10 @@ ui_components.py - Reusable widgets for the Pravda Translations window.
 import os
 import math
 import copy
+import ctypes
+import webbrowser
 
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QFileInfo, QSize, QPoint, QRect, QRectF, QPointF
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QFileInfo, QSize, QPoint, QRect, QRectF, QPointF, QPropertyAnimation, QEasingCurve
 from PyQt6.QtGui import (
     QColor, QPainter, QBrush, QFont, QFontDatabase, QIcon, QKeySequence,
     QPen, QPainterPath, QPixmap, QFontMetrics, QGuiApplication,
@@ -20,10 +22,15 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import (
     QWidget, QFrame, QHBoxLayout, QVBoxLayout, QLabel, QPushButton, QSlider,
     QDialog, QComboBox, QSpinBox, QFileIconProvider, QGridLayout, QLineEdit,
-    QCheckBox, QScrollArea, QTabWidget, QAbstractButton,
+    QCheckBox, QScrollArea, QTabWidget, QAbstractButton, QGraphicsOpacityEffect,
+    QSizePolicy,
 )
 
-from config import THEMES, apply_theme
+from config import (
+    THEMES, apply_theme, APP_VERSION, GITHUB_REPO, RELEASES_URL,
+    clamp_ui_scale, clamp_cc_width, clamp_cc_height, clamp_cc_font_size,
+)
+from updater import UpdateCheckWorker
 
 
 # ---------------------------------------------------------------- helpers
@@ -410,6 +417,10 @@ def _draw_icon(p: QPainter, name: str, rect: QRectF, color: QColor):
     elif name == "close":
         p.drawLine(QPointF(7, 7), QPointF(17, 17))
         p.drawLine(QPointF(17, 7), QPointF(7, 17))
+    elif name == "cc":
+        p.drawRoundedRect(QRectF(2.5, 5.5, 19.0, 13.0), 2.5, 2.5)
+        p.drawArc(QRectF(5.8, 9.0, 5.0, 6.0), 45 * 16, 270 * 16)
+        p.drawArc(QRectF(13.0, 9.0, 5.0, 6.0), 45 * 16, 270 * 16)
     p.restore()
 
 
@@ -807,6 +818,285 @@ class _Chip(QPushButton):
         self.setObjectName("themeChip")
 
 
+class CaptionOverlayWindow(QWidget):
+    """
+    Fixed-size floating click-through Closed Caption (CC) subtitle bar anchored to the
+    primary display. Uses a clean uniform rounded hairline border (no left accent bar)
+    and never resizes on incoming captions. Re-applies
+    WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED on every show.
+    """
+
+    GWL_EXSTYLE = -20
+    WS_EX_TRANSPARENT = 0x00000020
+    WS_EX_LAYERED = 0x00080000
+    WS_EX_NOACTIVATE = 0x08000000
+    IDLE_HIDE_MS = 6000
+    PAD_X = 20
+    PAD_Y = 8
+
+    def __init__(self, settings: dict):
+        super().__init__(None)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowTransparentForInput
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+        self._enabled = False
+        self._position = str(settings.get("cc_position", "bottom"))
+        self._show_original = bool(settings.get("cc_show_original", False))
+        self._font_size = clamp_cc_font_size(settings.get("cc_font_size", 22))
+        self._cc_width = clamp_cc_width(settings.get("cc_width", 760))
+        self._cc_height = clamp_cc_height(settings.get("cc_height", 96))
+        self._bg_hex = settings.get("bg_color", "#161616")
+        self._border_hex = settings.get("border_color", "#2E2E2E")
+        self._text_hex = settings.get("text_color", "#F4F1EA")
+        self._muted_hex = settings.get("muted_color", "#9E9A92")
+        self._orig_text = ""
+        self._trans_text = ""
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        self.pill = QFrame(self)
+        self.pill.setObjectName("ccPill")
+        lay = QVBoxLayout(self.pill)
+        lay.setContentsMargins(self.PAD_X, self.PAD_Y, self.PAD_X, self.PAD_Y)
+        lay.setSpacing(3)
+
+        self.orig_lbl = QLabel("", self.pill)
+        self.orig_lbl.setObjectName("ccOrig")
+        self.orig_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.orig_lbl.setWordWrap(False)
+        self.orig_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.orig_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        lay.addWidget(self.orig_lbl, 0)
+
+        self.trans_lbl = QLabel("", self.pill)
+        self.trans_lbl.setObjectName("ccTrans")
+        self.trans_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.trans_lbl.setWordWrap(True)
+        self.trans_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.trans_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+        lay.addWidget(self.trans_lbl, 1)
+
+        outer.addWidget(self.pill)
+
+        self._effect = QGraphicsOpacityEffect(self.pill)
+        self._effect.setOpacity(1.0)
+        self.pill.setGraphicsEffect(self._effect)
+
+        self._fade_timer = QTimer(self)
+        self._fade_timer.setSingleShot(True)
+        self._fade_timer.setInterval(self.IDLE_HIDE_MS)
+        self._fade_timer.timeout.connect(self._fade_out)
+
+        self._anim = QPropertyAnimation(self._effect, b"opacity", self)
+        self._anim.setDuration(280)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.finished.connect(self._on_anim_finished)
+
+        self._hook_primary_screen()
+        self.apply_theme(settings)
+        self.hide()
+
+    def _hook_primary_screen(self):
+        try:
+            scr = QGuiApplication.primaryScreen()
+            if scr is not None:
+                scr.availableGeometryChanged.connect(lambda _r: self._apply_geometry())
+        except Exception:
+            pass
+
+    def _apply_win32_styles(self):
+        try:
+            hwnd = int(self.winId())
+            ex = ctypes.windll.user32.GetWindowLongW(hwnd, self.GWL_EXSTYLE)
+            wanted = ex | self.WS_EX_NOACTIVATE | self.WS_EX_TRANSPARENT | self.WS_EX_LAYERED
+            if wanted != ex:
+                ctypes.windll.user32.SetWindowLongW(hwnd, self.GWL_EXSTYLE, wanted)
+        except Exception:
+            pass
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._apply_win32_styles()
+
+    @staticmethod
+    def _clean_text(text: str) -> str:
+        return " ".join((text or "").split())
+
+    def _fit_tail_to_rect(self, label: QLabel, text: str, max_w: int, max_h: int) -> str:
+        """
+        Keeps the most recent words visible inside (max_w x max_h) when wrapped text overflows
+        the fixed CC box height.
+        """
+        if not text:
+            return ""
+        fm = QFontMetrics(label.font())
+        avail_w = max(40, int(max_w))
+        avail_h = max(fm.height(), int(max_h))
+
+        def _fits(candidate: str) -> bool:
+            rect = fm.boundingRect(QRect(0, 0, avail_w, 10000), Qt.TextFlag.TextWordWrap, candidate)
+            return rect.height() <= avail_h
+
+        if _fits(text):
+            return text
+
+        words = text.split(" ")
+        if len(words) <= 1:
+            return fm.elidedText(text, Qt.TextElideMode.ElideLeft, avail_w)
+
+        # Binary-search for the longest trailing suffix of words that fits cleanly with "… ".
+        lo, hi = 1, len(words)
+        best = "… " + words[-1]
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            candidate = "… " + " ".join(words[-mid:])
+            if _fits(candidate):
+                best = candidate
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return best
+
+    def _render_caption_labels(self):
+        inner_w = max(80, self.width() - (self.PAD_X * 2) - 4)
+        inner_h = max(24, self.height() - (self.PAD_Y * 2) - 4)
+
+        show_orig = self._show_original and bool(self._orig_text)
+        orig_h = 0
+        if show_orig:
+            orig_fm = QFontMetrics(self.orig_lbl.font())
+            orig_h = orig_fm.height() + 4
+            self.orig_lbl.setFixedHeight(orig_h)
+            elided_orig = orig_fm.elidedText(self._orig_text, Qt.TextElideMode.ElideLeft, inner_w)
+            self.orig_lbl.setText(elided_orig)
+            self.orig_lbl.show()
+        else:
+            self.orig_lbl.setText("")
+            self.orig_lbl.hide()
+
+        trans_max_h = max(18, inner_h - orig_h - (3 if show_orig else 0))
+        fitted = self._fit_tail_to_rect(self.trans_lbl, self._trans_text, inner_w, trans_max_h)
+        self.trans_lbl.setText(fitted)
+
+    def apply_theme(self, settings: dict):
+        self._bg_hex = settings.get("bg_color", "#161616")
+        self._border_hex = settings.get("border_color", "#2E2E2E")
+        self._text_hex = settings.get("text_color", "#F4F1EA")
+        self._muted_hex = settings.get("muted_color", "#9E9A92")
+        self._position = str(settings.get("cc_position", "bottom"))
+        self._show_original = bool(settings.get("cc_show_original", False))
+        self._cc_width = clamp_cc_width(settings.get("cc_width", 760))
+        self._cc_height = clamp_cc_height(settings.get("cc_height", 96))
+        self._font_size = clamp_cc_font_size(settings.get("cc_font_size", 22))
+
+        bg = QColor(self._bg_hex)
+        orig_px = max(11, self._font_size - 7)
+        self.pill.setStyleSheet(f"""
+            QFrame#ccPill {{
+                background: rgba({bg.red()}, {bg.green()}, {bg.blue()}, 218);
+                border: 1px solid {self._border_hex};
+                border-radius: 8px;
+            }}
+            QLabel#ccOrig {{
+                color: {self._muted_hex};
+                font-family: 'Segoe UI Variable Text', 'Segoe UI';
+                font-size: {orig_px}px;
+                background: transparent;
+            }}
+            QLabel#ccTrans {{
+                color: {self._text_hex};
+                font-family: 'Segoe UI Variable Text', 'Segoe UI';
+                font-size: {self._font_size}px;
+                font-weight: 600;
+                background: transparent;
+            }}
+        """)
+        orig_font = make_font("Segoe UI Variable Text, Segoe UI", orig_px)
+        orig_font.setPixelSize(orig_px)
+        trans_font = make_font("Segoe UI Variable Text, Segoe UI", self._font_size, bold=True)
+        trans_font.setPixelSize(self._font_size)
+        self.orig_lbl.setFont(orig_font)
+        self.trans_lbl.setFont(trans_font)
+        self._apply_geometry()
+        if self._trans_text:
+            self._render_caption_labels()
+
+    def set_enabled(self, enabled: bool):
+        self._enabled = bool(enabled)
+        if not self._enabled:
+            self.clear()
+
+    def is_enabled(self) -> bool:
+        return self._enabled
+
+    def set_caption(self, trans_text: str, orig_text: str = ""):
+        if not self._enabled:
+            return
+        trans = self._clean_text(trans_text)
+        orig = self._clean_text(orig_text)
+        if not trans:
+            return
+        self._trans_text = trans
+        self._orig_text = orig
+        self._render_caption_labels()
+
+        self._fade_timer.stop()
+        self._anim.stop()
+        self._effect.setOpacity(1.0)
+        if not self.isVisible():
+            self._apply_geometry()
+            self.show()
+        self._apply_win32_styles()
+        self.raise_()
+        self._fade_timer.start(self.IDLE_HIDE_MS)
+
+    def clear(self):
+        self._fade_timer.stop()
+        self._anim.stop()
+        self._orig_text = ""
+        self._trans_text = ""
+        self.orig_lbl.setText("")
+        self.trans_lbl.setText("")
+        self.orig_lbl.hide()
+        self._effect.setOpacity(0.0)
+        if self.isVisible():
+            self.hide()
+
+    def _apply_geometry(self):
+        scr = QGuiApplication.primaryScreen()
+        avail = scr.availableGeometry() if scr is not None else QRect(0, 0, 1920, 1080)
+        w = min(self._cc_width, max(240, avail.width() - 32))
+        h = min(self._cc_height, max(56, avail.height() - 64))
+        self.setFixedSize(w, h)
+        self.pill.setFixedSize(w, h)
+        x = avail.x() + (avail.width() - w) // 2
+        if self._position == "top":
+            y = avail.y() + 32
+        else:
+            y = avail.y() + avail.height() - h - 48
+        self.move(x, y)
+
+    def _fade_out(self):
+        self._anim.stop()
+        self._anim.setStartValue(float(self._effect.opacity()))
+        self._anim.setEndValue(0.0)
+        self._anim.start()
+
+    def _on_anim_finished(self):
+        if self._effect.opacity() <= 0.01:
+            self.hide()
+
+
 class SettingsDialog(QDialog):
     """
     Landscape horizontal tabbed Settings dialog styled in the matte Pravda editorial theme.
@@ -821,11 +1111,24 @@ class SettingsDialog(QDialog):
     settingsChanged = pyqtSignal(dict)
     applyRestartRequested = pyqtSignal(dict)
     replayTutorialRequested = pyqtSignal()
+    settingsTutorialDone = pyqtSignal()
 
     RESTART_KEYS = (
         "whisper_model", "beam_size", "translator_backend", "local_ct2_model",
-        "deepseek_model", "api_keys", "openai_base_url", "openai_model", "anthropic_model",
+        "deepseek_model", "api_keys", "openai_base_url", "openai_model",
+        "anthropic_model", "ui_scale",
     )
+
+    UI_SCALES = [
+        (0.75, "75%"),
+        (0.85, "85%"),
+        (0.90, "90%"),
+        (1.00, "100% (Default)"),
+        (1.10, "110%"),
+        (1.25, "125%"),
+        (1.35, "135%"),
+        (1.50, "150%"),
+    ]
 
     MODELS = [
         ("auto", "Auto (best for this PC)"),
@@ -854,18 +1157,30 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Pravda Translations — Settings")
         self.setModal(True)
-        self.setMinimumSize(820, 465)
-        self.resize(840, 475)
+        scr = (parent.screen() if parent is not None and parent.screen() is not None else QGuiApplication.primaryScreen())
+        avail = scr.availableGeometry() if scr is not None else QRect(0, 0, 1280, 720)
+        min_w = min(820, max(540, avail.width() - 24))
+        min_h = min(465, max(360, avail.height() - 24))
+        init_w = min(840, max(min_w, avail.width() - 24))
+        init_h = min(505, max(min_h, avail.height() - 24))
+        self.setMinimumSize(min_w, min_h)
+        self.resize(init_w, init_h)
         if parent is not None and not parent.windowIcon().isNull():
             self.setWindowIcon(parent.windowIcon())
         self._restart_keys = tuple(restart_keys) if restart_keys is not None else self.RESTART_KEYS
         self.s = copy.deepcopy(settings)
         self.s.setdefault("hotkeys", {})
         self.s.setdefault("api_keys", {})
+        self.s["ui_scale"] = clamp_ui_scale(self.s.get("ui_scale", 1.0))
         self._initial_restart_snapshot = self._extract_restart_snapshot(self.s)
         self._pending_restart_keys = set()
         self._applied_on_accept = False
         self._checkboxes: list[PravdaCheckBox] = []
+        self._update_worker = None
+        self._update_url = RELEASES_URL
+        self._update_status_full = f"v{APP_VERSION}"
+        self._tutorial = None
+        self._did_auto_guide = False
 
         self._apply_dialog_style()
 
@@ -873,9 +1188,9 @@ class SettingsDialog(QDialog):
         outer.setContentsMargins(20, 14, 20, 14)
         outer.setSpacing(10)
 
-        # Editorial header: serif PRAVDA + thin vermilion hairline + tracked subtitle
+        # Editorial header: serif PRAVDA + SETTINGS | compact version/update controls + ? Guide
         header = QHBoxLayout()
-        header.setSpacing(12)
+        header.setSpacing(8)
         brand_lbl = QLabel("PRAVDA", self)
         brand_lbl.setObjectName("pravdaWordmark")
         sub_lbl = QLabel("SETTINGS", self)
@@ -883,6 +1198,34 @@ class SettingsDialog(QDialog):
         header.addWidget(brand_lbl)
         header.addWidget(sub_lbl, 0, Qt.AlignmentFlag.AlignBottom)
         header.addStretch(1)
+
+        self.update_status_lbl = QLabel("", self)
+        self.update_status_lbl.setObjectName("updateStatus")
+        self.update_status_lbl.setMaximumWidth(165)
+        self.update_status_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        header.addWidget(self.update_status_lbl)
+
+        self.download_update_btn = QPushButton("Download Update", self)
+        self.download_update_btn.setObjectName("pravdaHeaderPrimary")
+        self.download_update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.download_update_btn.clicked.connect(self._on_download_update)
+        self.download_update_btn.hide()
+        header.addWidget(self.download_update_btn)
+
+        self.check_update_btn = QPushButton("Check for Updates", self)
+        self.check_update_btn.setObjectName("pravdaHeaderGhost")
+        self.check_update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.check_update_btn.clicked.connect(self._on_check_updates)
+        header.addWidget(self.check_update_btn)
+
+        self.guide_btn = QPushButton("?  Guide", self)
+        self.guide_btn.setObjectName("pravdaHeaderGhost")
+        self.guide_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.guide_btn.setToolTip("Walk through each Settings tab")
+        self.guide_btn.clicked.connect(self._launch_settings_tutorial)
+        header.addWidget(self.guide_btn)
+
+        self._set_update_status(f"v{APP_VERSION}")
         outer.addLayout(header)
 
         rule = QFrame(self)
@@ -896,10 +1239,12 @@ class SettingsDialog(QDialog):
         self.tabs.setDocumentMode(True)
         self.tabs.setUsesScrollButtons(False)
         self.tabs.tabBar().setExpanding(False)
-        self.tabs.addTab(self._build_audio_whisper_tab(), "AUDIO && WHISPER")
-        self.tabs.addTab(self._build_translation_tab(), "TRANSLATION")
         self.tabs.addTab(self._build_appearance_tab(), "APPEARANCE")
-        self.tabs.addTab(self._build_voice_hotkeys_tab(voices or []), "VOICE && HOTKEYS")
+        self.tabs.addTab(self._build_translation_tab(), "TRANSLATION")
+        self.tabs.addTab(self._build_voice_tab(voices or []), "VOICE")
+        self.tabs.addTab(self._build_hotkeys_tab(), "HOTKEYS")
+        self.tabs.addTab(self._build_advanced_tab(), "ADVANCED")
+        self.tabs.setCurrentIndex(0)
         outer.addWidget(self.tabs, 1)
 
         # Bottom horizontal action bar (buttons always stay compact right-aligned)
@@ -908,30 +1253,32 @@ class SettingsDialog(QDialog):
         bottom_rule.setFixedHeight(1)
         outer.addWidget(bottom_rule)
 
-        footer = QHBoxLayout()
+        self.footer_bar = QWidget(self)
+        footer = QHBoxLayout(self.footer_bar)
+        footer.setContentsMargins(0, 0, 0, 0)
         footer.setSpacing(10)
-        self.replay_tutorial_btn = QPushButton("Replay Tutorial", self)
+        self.replay_tutorial_btn = QPushButton("Replay Tutorial", self.footer_bar)
         self.replay_tutorial_btn.setObjectName("pravdaGhost")
         self.replay_tutorial_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.replay_tutorial_btn.clicked.connect(self._on_replay_tutorial)
         footer.addWidget(self.replay_tutorial_btn)
-        self.restart_notice = QLabel("Restart required to apply", self)
+        self.restart_notice = QLabel("Restart required to apply", self.footer_bar)
         self.restart_notice.setObjectName("restartNotice")
         self.restart_notice.hide()
         self.apply_status = self.restart_notice  # compat alias
         footer.addWidget(self.restart_notice)
         footer.addStretch(1)
-        self.apply_btn = QPushButton("Apply && Close", self)
+        self.apply_btn = QPushButton("Apply && Close", self.footer_bar)
         self.apply_btn.setObjectName("pravdaPrimary")
         self.apply_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.apply_btn.clicked.connect(self._on_apply_clicked)
         footer.addWidget(self.apply_btn)
-        close_btn = QPushButton("Close", self)
+        close_btn = QPushButton("Close", self.footer_bar)
         close_btn.setObjectName("pravdaGhost")
         close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         close_btn.clicked.connect(self.close)
         footer.addWidget(close_btn)
-        outer.addLayout(footer)
+        outer.addWidget(self.footer_bar)
 
         self._apply_dialog_style()
         self._refresh_apply_state()
@@ -991,8 +1338,8 @@ class SettingsDialog(QDialog):
         QTabWidget#pravdaTabs QTabBar::tab {{
             background: transparent; color: {muted}; border: none;
             border-bottom: 2px solid transparent;
-            padding: 8px 14px; margin-right: 4px;
-            font-family: 'Segoe UI'; font-size: 11px; font-weight: 600; letter-spacing: 1.4px;
+            padding: 8px 12px; margin-right: 2px;
+            font-family: 'Segoe UI'; font-size: 11px; font-weight: 600; letter-spacing: 1.3px;
         }}
         QTabWidget#pravdaTabs QTabBar::tab:hover {{ color: {text}; }}
         QTabWidget#pravdaTabs QTabBar::tab:selected {{
@@ -1023,7 +1370,7 @@ class SettingsDialog(QDialog):
         }}
         QPushButton#themeChip {{
             background: {elev}; border: 1px solid {border}; border-radius: 4px;
-            padding: 8px 10px; color: {text}; font-size: 11px; font-weight: 600;
+            padding: 6px 8px; color: {text}; font-size: 11px; font-weight: 600;
         }}
         QPushButton#themeChip:hover {{ border-color: {accent}; }}
         QPushButton#themeChip:checked {{
@@ -1047,9 +1394,23 @@ class SettingsDialog(QDialog):
             border-radius: 4px; padding: 7px 16px; font-size: 11px; font-weight: 600;
         }}
         QPushButton#pravdaGhost:hover {{ border-color: {accent}; color: {accent}; }}
+        QLabel#updateStatus {{ color: {muted}; font-size: 11px; }}
+        QPushButton#pravdaHeaderGhost {{
+            background: transparent; color: {text}; border: 1px solid {border};
+            border-radius: 4px; padding: 4px 10px; font-size: 11px; font-weight: 600;
+        }}
+        QPushButton#pravdaHeaderGhost:hover {{ border-color: {accent}; color: {accent}; }}
+        QPushButton#pravdaHeaderGhost:disabled {{ color: {muted}; border-color: {border}; }}
+        QPushButton#pravdaHeaderPrimary {{
+            background: {accent}; color: #F4F1EA; border: none;
+            border-radius: 4px; padding: 4px 10px; font-size: 11px; font-weight: 700;
+        }}
+        QPushButton#pravdaHeaderPrimary:hover {{ background: {hover_accent}; }}
         """)
         for cb in getattr(self, "_checkboxes", []):
             cb.set_theme_colors(elev, border, text, accent)
+        if hasattr(self, "update_status_lbl"):
+            self._set_update_status(self._update_status_full)
 
     # -- helpers
     def _section(self, text: str, parent) -> QLabel:
@@ -1066,14 +1427,18 @@ class SettingsDialog(QDialog):
         return card, lay
 
     # -- tabs (2-column horizontal grid layout)
-    def _build_audio_whisper_tab(self) -> QWidget:
+    def _build_advanced_tab(self) -> QWidget:
         tab = QWidget()
-        grid = QGridLayout(tab)
-        grid.setContentsMargins(0, 0, 0, 0)
+        root = QVBoxLayout(tab)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(8)
+
+        grid = QGridLayout()
         grid.setSpacing(12)
 
         # Left card: Model & Timing
         c_left, lv = self._card(tab)
+        self._tab4_left = c_left
         lv.addWidget(self._section("Recognition Engine", c_left))
         self.model_combo = self._combo_row(
             lv, c_left, "Whisper model", self.MODELS,
@@ -1096,6 +1461,7 @@ class SettingsDialog(QDialog):
 
         # Right card: Audio Mode & Context (live, never restarts Whisper)
         c_right, rv = self._card(tab)
+        self._tab4_right = c_right
         rv.addWidget(self._section("Audio Mode & Context", c_right))
 
         mode_row = QHBoxLayout()
@@ -1142,7 +1508,15 @@ class SettingsDialog(QDialog):
         grid.addWidget(c_right, 0, 1)
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
-        grid.setRowStretch(0, 1)
+        root.addLayout(grid, 1)
+
+        note = QLabel(
+            "Defaults work automatically for most computers — only adjust these if you want custom speech-engine tuning.",
+            tab,
+        )
+        note.setObjectName("muted")
+        note.setWordWrap(True)
+        root.addWidget(note)
         return tab
 
     def _build_translation_tab(self) -> QWidget:
@@ -1157,6 +1531,7 @@ class SettingsDialog(QDialog):
 
         # Left card: Provider, Local CT2, DeepL, DeepSeek
         c_left, lv = self._card(tab)
+        self._tab1_left = c_left
         lv.addWidget(self._section("Engine & Providers", c_left))
         self.backend_combo = self._combo_row(
             lv, c_left, "Service", self.BACKENDS,
@@ -1232,11 +1607,13 @@ class SettingsDialog(QDialog):
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(12)
 
-        # Left card: Theme presets
+        # Left card: Theme presets + Closed Captions (live, wrapped cleanly so no clipping at 125%-150%)
         c_left, lv = self._card(tab)
+        lv.setSpacing(6)
+        self._tab0_left = c_left
         lv.addWidget(self._section("Theme Presets", c_left))
         chips = QGridLayout()
-        chips.setSpacing(8)
+        chips.setSpacing(5)
         self._chips = {}
         for i, name in enumerate(THEMES):
             chip = _Chip(name, c_left)
@@ -1245,10 +1622,49 @@ class SettingsDialog(QDialog):
             self._chips[name] = chip
             chips.addWidget(chip, i // 2, i % 2)
         lv.addLayout(chips)
+
+        cc_rule = QFrame(c_left)
+        cc_rule.setObjectName("dialogHairline")
+        cc_rule.setFixedHeight(1)
+        lv.addWidget(cc_rule)
+
+        lv.addWidget(self._section("Closed Captions", c_left))
+        self.cc_pos_combo = self._combo_row(
+            lv, c_left, "Caption position",
+            [("bottom", "Bottom"), ("top", "Top")],
+            str(self.s.get("cc_position", "bottom")),
+            lambda v: self._set("cc_position", v),
+            fixed_width=130,
+        )
+        self.cc_font_slider = self._slider_row(
+            lv, c_left, "Caption text size", 14, 38,
+            clamp_cc_font_size(self.s.get("cc_font_size", 22)),
+            lambda v: f"{v} px", lambda v: self._set("cc_font_size", clamp_cc_font_size(v)), slider_width=120,
+        )
+        # Integer step sliders: 18..70 * 20 = 360..1400 px; 14..60 * 4 = 56..240 px.
+        cc_w_init = clamp_cc_width(self.s.get("cc_width", 760))
+        self.cc_width_slider = self._slider_row(
+            lv, c_left, "Caption width", 18, 70,
+            max(18, min(70, round(cc_w_init / 20))),
+            lambda v: f"{v * 20} px", lambda v: self._set("cc_width", int(v * 20)), slider_width=120,
+        )
+        cc_h_init = clamp_cc_height(self.s.get("cc_height", 96))
+        self.cc_height_slider = self._slider_row(
+            lv, c_left, "Caption height", 14, 60,
+            max(14, min(60, round(cc_h_init / 4))),
+            lambda v: f"{v * 4} px", lambda v: self._set("cc_height", int(v * 4)), slider_width=120,
+        )
+        self.cc_orig_check = self._make_checkbox(
+            "Show original line", c_left,
+            bool(self.s.get("cc_show_original", False)),
+            lambda v: self._set("cc_show_original", bool(v)),
+        )
+        lv.addWidget(self.cc_orig_check)
         lv.addStretch(1)
 
-        # Right card: Typography, Opacity, History
+        # Right card: Typography, Opacity, History, UI Scale
         c_right, rv = self._card(tab)
+        self._tab0_right = c_right
         rv.addWidget(self._section("Display & Transcript", c_right))
         self._slider_row(
             rv, c_right, "Font size", 11, 26, int(self.s.get("font_size", 15)),
@@ -1271,6 +1687,26 @@ class SettingsDialog(QDialog):
         spin.valueChanged.connect(lambda v: self._set("history_limit", v))
         hist_row.addWidget(spin)
         rv.addLayout(hist_row)
+
+        scale_rule = QFrame(c_right)
+        scale_rule.setObjectName("dialogHairline")
+        scale_rule.setFixedHeight(1)
+        rv.addWidget(scale_rule)
+
+        self.ui_scale_combo = self._combo_row(
+            rv, c_right, "UI scale", self.UI_SCALES,
+            clamp_ui_scale(self.s.get("ui_scale", 1.0)),
+            lambda v: self._stage("ui_scale", clamp_ui_scale(v)),
+            fixed_width=150,
+        )
+        scale_note = QLabel(
+            "Scales the whole window, buttons, and menus (restart required). "
+            "Multiplies on top of Windows Display Scaling.",
+            c_right,
+        )
+        scale_note.setObjectName("muted")
+        scale_note.setWordWrap(True)
+        rv.addWidget(scale_note)
         rv.addStretch(1)
 
         grid.addWidget(c_left, 0, 0)
@@ -1280,15 +1716,16 @@ class SettingsDialog(QDialog):
         grid.setRowStretch(0, 1)
         return tab
 
-    def _build_voice_hotkeys_tab(self, voices) -> QWidget:
+    def _build_voice_tab(self, voices) -> QWidget:
         tab = QWidget()
         grid = QGridLayout(tab)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(12)
 
-        # Left card: Voice / TTS
+        # Left card: Read Aloud Options
         c_left, lv = self._card(tab)
-        lv.addWidget(self._section("Text-to-Speech", c_left))
+        self._tab2_card = c_left
+        lv.addWidget(self._section("Read Aloud Options", c_left))
         auto_read_check = self._make_checkbox(
             "Read Aloud (speak incoming translations)", c_left,
             bool(self.s.get("tts_auto_read", False)),
@@ -1310,41 +1747,25 @@ class SettingsDialog(QDialog):
             lambda v: self._set("tts_mic_auto", bool(v)),
         )
         lv.addWidget(mic_check)
+        lv.addStretch(1)
 
+        # Right card: Voice & Speed
+        c_right, rv = self._card(tab)
+        rv.addWidget(self._section("Voice & Speed", c_right))
         options = [("auto", "Auto (voice for target language)")] + [(n, n) for n, _lcid in voices]
         self.voice_combo = self._combo_row(
-            lv, c_left, "Voice", options,
+            rv, c_right, "Voice", options,
             self.s.get("tts_voice", "auto"),
             lambda v: self._set("tts_voice", v), min_width=195,
         )
         self._slider_row(
-            lv, c_left, "Speed", -5, 5, int(self.s.get("tts_rate", 0)),
-            lambda v: f"{v:+d}", lambda v: self._set("tts_rate", int(v)), slider_width=130,
+            rv, c_right, "Speed", -5, 5, int(self.s.get("tts_rate", 0)),
+            lambda v: f"{v:+d}", lambda v: self._set("tts_rate", int(v)), slider_width=140,
         )
-        hint = QLabel("Install more voices in Windows Settings › Time & language › Speech.", c_left)
+        hint = QLabel("Install more voices in Windows Settings › Time & language › Speech.", c_right)
         hint.setObjectName("muted")
         hint.setWordWrap(True)
-        lv.addWidget(hint)
-        lv.addStretch(1)
-
-        # Right card: Global Hotkeys
-        c_right, rv = self._card(tab)
-        rv.addWidget(self._section("Global Hotkeys", c_right))
-        hk = self.s.get("hotkeys", {})
-        self._hotkey_edits = {}
-        for key, label in self.HOTKEYS:
-            row = QHBoxLayout()
-            row.addWidget(QLabel(label, c_right))
-            row.addStretch(1)
-            edit = HotkeyEdit(hk.get(key, ""), c_right)
-            edit.changed.connect(lambda v, k=key: self._set_nested("hotkeys", k, v))
-            self._hotkey_edits[key] = edit
-            row.addWidget(edit)
-            rv.addLayout(row)
-        self.hotkey_status = QLabel("", c_right)
-        self.hotkey_status.setObjectName("muted")
-        self.hotkey_status.setWordWrap(True)
-        rv.addWidget(self.hotkey_status)
+        rv.addWidget(hint)
         rv.addStretch(1)
 
         grid.addWidget(c_left, 0, 0)
@@ -1352,6 +1773,42 @@ class SettingsDialog(QDialog):
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
         grid.setRowStretch(0, 1)
+        return tab
+
+    def _build_hotkeys_tab(self) -> QWidget:
+        tab = QWidget()
+        root = QVBoxLayout(tab)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(8)
+
+        card, rv = self._card(tab)
+        self._tab3_card = card
+        rv.addWidget(self._section("Global Hotkeys", card))
+        hk = self.s.get("hotkeys", {})
+        self._hotkey_edits = {}
+        for key, label in self.HOTKEYS:
+            row = QHBoxLayout()
+            row.addWidget(QLabel(label, card))
+            row.addStretch(1)
+            edit = HotkeyEdit(hk.get(key, ""), card)
+            edit.changed.connect(lambda v, k=key: self._set_nested("hotkeys", k, v))
+            self._hotkey_edits[key] = edit
+            row.addWidget(edit)
+            rv.addLayout(row)
+        self.hotkey_status = QLabel("", card)
+        self.hotkey_status.setObjectName("muted")
+        self.hotkey_status.setWordWrap(True)
+        rv.addWidget(self.hotkey_status)
+        rv.addStretch(1)
+        root.addWidget(card, 1)
+
+        helper = QLabel(
+            "Click a box and press keys to bind. Press Esc to cancel or Backspace to disable a shortcut.",
+            tab,
+        )
+        helper.setObjectName("muted")
+        helper.setWordWrap(True)
+        root.addWidget(helper)
         return tab
 
     # -- row builders
@@ -1378,12 +1835,12 @@ class SettingsDialog(QDialog):
         parent_layout.addLayout(row)
         return slider
 
-    def _combo_row(self, parent_layout, host, label, options, current, on_change, min_width=200):
+    def _combo_row(self, parent_layout, host, label, options, current, on_change, min_width=200, fixed_width=None):
         row = QHBoxLayout()
         row.addWidget(QLabel(label, host))
         row.addStretch(1)
         combo = QComboBox(host)
-        combo.setFixedWidth(max(min_width, 215))
+        combo.setFixedWidth(fixed_width if fixed_width is not None else max(min_width, 215))
         for value, text in options:
             combo.addItem(text, value)
         idx = combo.findData(current)
@@ -1441,8 +1898,9 @@ class SettingsDialog(QDialog):
 
     def _refresh_apply_state(self):
         pending = bool(self._pending_restart_keys)
+        self.restart_notice.setText("App will restart to apply changes")
         self.restart_notice.setVisible(pending)
-        self.apply_btn.setText("Apply" if pending else "Apply && Close")
+        self.apply_btn.setText("Apply && Restart" if pending else "Apply && Close")
         self.apply_btn.setEnabled(True)
 
     def _on_apply_clicked(self):
@@ -1468,9 +1926,160 @@ class SettingsDialog(QDialog):
         self._refresh_apply_state()
         self.applyRestartRequested.emit(payload)
 
+    def _cancel_update_worker(self):
+        if self._update_worker is not None:
+            self._update_worker.cancel()
+            self._update_worker = None
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._did_auto_guide and not self.s.get("has_seen_settings_tutorial", False):
+            self._did_auto_guide = True
+            QTimer.singleShot(250, self._launch_settings_tutorial)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._tutorial is not None and self._tutorial.isVisible():
+            self._tutorial.reposition()
+
+    def reject(self):
+        self._cancel_update_worker()
+        super().reject()
+
     def closeEvent(self, event):
         # Closing via X/Esc without clicking Apply leaves staged restart edits uncommitted.
+        self._cancel_update_worker()
         super().closeEvent(event)
+
+    def _set_update_status(self, full_text: str):
+        self._update_status_full = str(full_text or "")
+        fm = QFontMetrics(self.update_status_lbl.font())
+        max_w = max(80, self.update_status_lbl.maximumWidth() - 4)
+        elided = fm.elidedText(self._update_status_full, Qt.TextElideMode.ElideRight, max_w)
+        self.update_status_lbl.setText(elided)
+        self.update_status_lbl.setToolTip(self._update_status_full)
+
+    def _on_check_updates(self):
+        if self._update_worker is not None:
+            return
+        self.check_update_btn.setEnabled(False)
+        self.download_update_btn.hide()
+        self._set_update_status("Checking…")
+        worker = UpdateCheckWorker(APP_VERSION, GITHUB_REPO, parent=self)
+        worker.finished.connect(self._on_update_check_done)
+        self._update_worker = worker
+        worker.start()
+
+    def _on_update_check_done(self, result: dict):
+        self._update_worker = None
+        if not self.isVisible():
+            return
+        self.check_update_btn.setEnabled(True)
+        status = result.get("status", "error")
+        msg = result.get("message", "Update check failed.")
+        self._update_url = result.get("url") or RELEASES_URL
+        self._set_update_status(msg)
+        if status == "update_available":
+            self.download_update_btn.show()
+            self.download_update_btn.setToolTip(self._update_url)
+        else:
+            self.download_update_btn.hide()
+
+    def _on_download_update(self):
+        try:
+            webbrowser.open(self._update_url or RELEASES_URL)
+        except Exception:
+            pass
+
+    def _launch_settings_tutorial(self):
+        if self._tutorial is not None and self._tutorial.isVisible():
+            return
+        orig_tab = self.tabs.currentIndex()
+
+        def _tab(idx: int):
+            def _fn():
+                if self.tabs.currentIndex() != idx:
+                    self.tabs.setCurrentIndex(idx)
+            return _fn
+
+        steps = [
+            {
+                "title": "Five Sections",
+                "description": (
+                    "Switch between Appearance, Translation, Voice, Hotkeys, and Advanced using these tabs."
+                ),
+                "target": lambda: self.tabs.tabBar(),
+            },
+            {
+                "title": "Themes & Closed Captions",
+                "description": (
+                    "Pick a color theme and adjust the floating CC subtitle box size, text size, position, and original line."
+                ),
+                "target": lambda: self._tab0_left,
+                "before_step": _tab(0),
+            },
+            {
+                "title": "Display & UI Scale",
+                "description": (
+                    "Adjust whole-app UI Scale (75%–150%), main transcript font size, window opacity, and history limit."
+                ),
+                "target": lambda: self._tab0_right,
+                "before_step": _tab(0),
+            },
+            {
+                "title": "Translation Provider",
+                "description": (
+                    "Free Google Translate works right out of the box. Optional DeepL, DeepSeek, OpenAI, or Claude keys live here."
+                ),
+                "target": lambda: self._tab1_left,
+                "before_step": _tab(1),
+            },
+            {
+                "title": "Voice / Read Aloud",
+                "description": (
+                    "Choose offline Windows text-to-speech voices, toggle Read Aloud, and adjust speaking speed."
+                ),
+                "target": lambda: self.tabs.widget(2),
+                "before_step": _tab(2),
+            },
+            {
+                "title": "Global Hotkeys",
+                "description": (
+                    "Set optional keyboard shortcuts that work inside games and other apps — Esc cancels, Backspace clears."
+                ),
+                "target": lambda: self._tab3_card,
+                "before_step": _tab(3),
+            },
+            {
+                "title": "Advanced & Recognition Engine",
+                "description": (
+                    "Keep Whisper model on Auto unless you want custom tuning for Voice Chat vs Music mode, pause timing, or context."
+                ),
+                "target": lambda: self.tabs.widget(4),
+                "before_step": _tab(4),
+            },
+            {
+                "title": "Apply & Restart",
+                "description": (
+                    "Live controls save automatically. Settings that need a reload switch this button to Apply & Restart and relaunch Pravda for you automatically."
+                ),
+                "target": lambda: self.footer_bar,
+            },
+        ]
+
+        overlay = TutorialOverlay(self, steps, done_label="Done")
+
+        def _on_done(_completed: bool):
+            self.s["has_seen_settings_tutorial"] = True
+            self.settingsTutorialDone.emit()
+            if 0 <= orig_tab < self.tabs.count():
+                self.tabs.setCurrentIndex(orig_tab)
+            self._tutorial = None
+            overlay.deleteLater()
+
+        overlay.finished.connect(_on_done)
+        self._tutorial = overlay
+        overlay.start()
 
     def _pick_theme(self, name: str):
         for n, chip in self._chips.items():
@@ -1496,12 +2105,13 @@ class TutorialOverlay(QWidget):
 
     finished = pyqtSignal(bool)  # True = completed, False = skipped
 
-    def __init__(self, parent: QWidget, steps: list[dict]):
+    def __init__(self, parent: QWidget, steps: list[dict], done_label: str = "Get Started"):
         super().__init__(parent)
         self._steps = list(steps)
         self._index = 0
         self._target_rect = QRectF()
         self._closed = False
+        self._done_label = done_label
 
         self.setObjectName("tutorialOverlay")
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -1656,18 +2266,23 @@ class TutorialOverlay(QWidget):
             self.finish()
             return
         step = self._steps[self._index]
-        prep = step.get("prepare")
+        prep = step.get("before_step") or step.get("prepare")
         if callable(prep):
             prep()
             par = self.parentWidget()
-            if par is not None and par.layout() is not None:
-                par.layout().activate()
+            if par is not None:
+                if par.layout() is not None:
+                    par.layout().activate()
+                for tw in par.findChildren(QTabWidget):
+                    cur = tw.currentWidget()
+                    if cur is not None and cur.layout() is not None:
+                        cur.layout().activate()
         total = len(self._steps)
         self.step_lbl.setText(f"STEP {self._index + 1} OF {total}")
         self.title_lbl.setText(step.get("title", ""))
         self.desc_lbl.setText(step.get("description", ""))
         self.back_btn.setEnabled(self._index > 0)
-        self.next_btn.setText("Get Started" if self._index == total - 1 else "Next")
+        self.next_btn.setText(self._done_label if self._index == total - 1 else "Next")
         self.card.adjustSize()
         self.reposition()
 

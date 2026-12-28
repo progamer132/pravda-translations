@@ -20,6 +20,7 @@ import time
 import logging
 import ctypes
 import threading
+import subprocess
 
 import keyboard
 import ctranslate2
@@ -33,9 +34,9 @@ from PyQt6.QtWidgets import (
 
 from log_setup import setup_logging, install_crash_logger
 from pipeline_sync import SentenceIdCounter, AudioPacketQueue
-from config import load_settings, save_settings, APP_DIR, BUNDLE_DIR, DATA_DIR
+from config import load_settings, save_settings, APP_DIR, BUNDLE_DIR, DATA_DIR, APP_VERSION, IS_FROZEN, clamp_ui_scale
 from ui_components import (
-    DragArea, LevelMeter, AppRow, SettingsDialog, TutorialOverlay,
+    DragArea, LevelMeter, AppRow, SettingsDialog, TutorialOverlay, CaptionOverlayWindow,
     snap_target_geometry, make_font, IconButton, LogoButton,
 )
 from loopback_capture import (
@@ -106,6 +107,21 @@ TGT_LANGUAGES = [
     ("Portuguese (Brazil)", "pt"),
 ]
 LANG_NAMES = {code: name for name, code in SRC_LANGUAGES + TGT_LANGUAGES}
+
+def build_relaunch_command(frozen: bool, executable: str, script_path: str, argv: list[str]) -> list[str]:
+    """Builds the argv list to relaunch Pravda Translations cleanly after Apply & Restart."""
+    extra = [a for a in (argv or []) if a and a != "--reset-scale"]
+    if frozen:
+        return [executable, *extra]
+    return [executable, os.path.abspath(script_path), *extra]
+
+
+def build_relaunch_env(base_env: dict) -> dict[str, str]:
+    """Copies environment dict and strips QT_SCALE_FACTOR so 100% scale never inherits an old factor."""
+    env = {str(k): str(v) for k, v in (base_env or {}).items()}
+    env.pop("QT_SCALE_FACTOR", None)
+    return env
+
 
 # Error messages from capture threads that mean "go back to the source picker"
 CAPTURE_ERROR_PREFIXES = ("Failed", "proc-tap not available", "No apps", "Error")
@@ -732,6 +748,9 @@ class PravdaWindow(QWidget):
         self._normal_geometry = None
         self._snap_state = None  # None | "max" | "left" | "right"
         self._hidden_sids = {}   # insertion-ordered bounded set (max 500)
+        self._orig_by_sid = {}   # bounded original-line cache for CC overlay (max 100)
+        self._last_cc_sid = None
+        self._restarting = False
         self.tutorial = None
         self._selected_mic_device = None
         self._restart_lock = threading.Lock()
@@ -753,10 +772,17 @@ class PravdaWindow(QWidget):
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setWindowTitle("Pravda Translations")
-        self.setMinimumSize(self.RESIZE_MIN)
-        self.resize(int(self.settings.get("window_width", 1120)), int(self.settings.get("window_height", 640)))
+        scr = self.screen() or QApplication.primaryScreen()
+        avail = scr.availableGeometry() if scr is not None else QRect(0, 0, 1280, 720)
+        min_w = min(self.RESIZE_MIN.width(), max(540, avail.width() - 24))
+        min_h = min(self.RESIZE_MIN.height(), max(360, avail.height() - 24))
+        init_w = min(int(self.settings.get("window_width", 1120)), max(min_w, avail.width() - 24))
+        init_h = min(int(self.settings.get("window_height", 640)), max(min_h, avail.height() - 24))
+        self.setMinimumSize(min_w, min_h)
+        self.resize(init_w, init_h)
 
         self._build_ui()
+        self.caption_overlay = CaptionOverlayWindow(self.settings)
         self.toast = ToastPill(self)
         self.transcript.row_copied.connect(lambda _t: self.toast.show_message("Copied"))
         self.bridge.orig_signal.connect(self._on_orig)
@@ -930,6 +956,11 @@ class PravdaWindow(QWidget):
         self.rail_apps.setToolTip("Choose a sound source")
         self.rail_apps.clicked.connect(self._show_picker)
         v.addWidget(self.rail_apps)
+        self.rail_cc = IconButton("cc", rail, checkable=True, size=40)
+        self.rail_cc.setToolTip("Closed captions overlay (main display)")
+        self.rail_cc.setChecked(bool(self.settings.get("cc_enabled", False)))
+        self.rail_cc.clicked.connect(self._toggle_cc)
+        v.addWidget(self.rail_cc)
         v.addStretch(1)
         self.rail_settings = IconButton("gear", rail, size=40)
         self.rail_settings.setToolTip("Settings")
@@ -1090,8 +1121,22 @@ class PravdaWindow(QWidget):
         for btn in self.findChildren(IconButton):
             btn.set_colors(self.settings["muted_color"], self.settings["accent_color"])
         self.rail_logo.set_colors(self.settings["muted_color"], self.settings["accent_color"])
+        if hasattr(self, "caption_overlay"):
+            self.caption_overlay.apply_theme(self.settings)
         self._refresh_device_badge()
         self._update_limit_label()
+
+    def restore_cc_state(self):
+        """Activates the floating CC bar only after the splash screen has closed."""
+        enabled = bool(self.settings.get("cc_enabled", False))
+        self.rail_cc.setChecked(enabled)
+        self.caption_overlay.set_enabled(enabled)
+
+    def _toggle_cc(self):
+        enabled = self.rail_cc.isChecked()
+        self.settings["cc_enabled"] = enabled
+        self.caption_overlay.set_enabled(enabled)
+        self._schedule_save()
 
     def _update_limit_label(self):
         raw = self.settings.get("history_limit", 20)
@@ -1233,10 +1278,12 @@ class PravdaWindow(QWidget):
 
     # ------------------------------------------------------------ capture
     RESTART_KEYS = ("whisper_model", "beam_size", "translator_backend", "local_ct2_model",
-                    "deepseek_model", "api_keys", "openai_base_url", "openai_model", "anthropic_model")
+                    "deepseek_model", "api_keys", "openai_base_url", "openai_model",
+                    "anthropic_model", "ui_scale")
     STYLE_KEYS = ("theme", "bg_color", "card_color", "border_color", "text_color",
                   "muted_color", "accent_color", "trans_color", "font_family",
-                  "font_size", "history_limit", "silence_pause", "music_mode")
+                  "font_size", "history_limit", "silence_pause", "music_mode",
+                  "cc_position", "cc_show_original", "cc_font_size", "cc_width", "cc_height")
 
     def _schedule_save(self):
         self._save_timer.start()
@@ -1438,6 +1485,11 @@ class PravdaWindow(QWidget):
 
     def _hide_sid(self, sid: int):
         self._hidden_sids[sid] = None
+        self._orig_by_sid.pop(sid, None)
+        if self._last_cc_sid == sid:
+            self._last_cc_sid = None
+            if hasattr(self, "caption_overlay"):
+                self.caption_overlay.clear()
         while len(self._hidden_sids) > 500:
             oldest = next(iter(self._hidden_sids))
             self._hidden_sids.pop(oldest, None)
@@ -1453,6 +1505,10 @@ class PravdaWindow(QWidget):
             logger.info("Hiding subtitle-credit line (orig sid=%s): %r", sid, text)
             self._hide_sid(sid)
             return
+        self._orig_by_sid[sid] = text
+        while len(self._orig_by_sid) > 100:
+            oldest = next(iter(self._orig_by_sid))
+            self._orig_by_sid.pop(oldest, None)
         self.transcript.upsert("orig", sid, text, is_final)
 
     def _on_trans(self, sid: int, text: str, is_final: bool):
@@ -1463,6 +1519,9 @@ class PravdaWindow(QWidget):
             self._hide_sid(sid)
             return
         self.transcript.upsert("trans", sid, text, is_final)
+        if hasattr(self, "caption_overlay") and self.caption_overlay.is_enabled():
+            self._last_cc_sid = sid
+            self.caption_overlay.set_caption(text, self._orig_by_sid.get(sid, ""))
         if is_final and (
             bool(self.settings.get("tts_auto_read", False))
             or (self.capture_is_mic and bool(self.settings.get("tts_mic_auto", True)))
@@ -1472,6 +1531,10 @@ class PravdaWindow(QWidget):
     # ------------------------------------------------------------ transcript actions
     def _clear_chat(self):
         self._hidden_sids.clear()
+        self._orig_by_sid.clear()
+        self._last_cc_sid = None
+        if hasattr(self, "caption_overlay"):
+            self.caption_overlay.clear()
         self.transcript.clear()
         if self.transcriber_thread is not None and hasattr(self.transcriber_thread, "reset_context"):
             self.transcriber_thread.reset_context()
@@ -1558,17 +1621,27 @@ class PravdaWindow(QWidget):
             dialog.show_hotkey_error(f"Not registered: {self._hotkey_error}" if self._hotkey_error
                                      else "All hotkeys are active.")
 
+        should_restart = {"flag": False}
+
         def on_apply_restart_keys(changes: dict):
-            # Persist restart-requiring updates cleanly without force-restarting mid-session.
+            # Persist restart-requiring updates; relaunch happens cleanly after dialog.exec() returns.
             self._apply_settings(changes, allow_restart=False, immediate_save=True)
-            self.toast.show_message("Restart required to apply", hold_ms=1800, show_check=False)
+            should_restart["flag"] = True
+
+        def _on_settings_tutorial_done():
+            self.settings["has_seen_settings_tutorial"] = True
+            self._save_timer.stop()
+            save_settings(self.settings)
 
         dialog.settingsChanged.connect(on_live_change)
         dialog.applyRestartRequested.connect(on_apply_restart_keys)
         dialog.replayTutorialRequested.connect(lambda: QTimer.singleShot(80, self._launch_tutorial))
+        dialog.settingsTutorialDone.connect(_on_settings_tutorial_done)
         dialog.show_hotkey_error(f"Not registered: {self._hotkey_error}" if self._hotkey_error
                                  else "All hotkeys are active.")
         dialog.exec()
+        if should_restart["flag"]:
+            QTimer.singleShot(0, self._restart_application)
 
     def _launch_tutorial(self):
         if self.tutorial is not None and self.tutorial.isVisible():
@@ -1592,6 +1665,14 @@ class PravdaWindow(QWidget):
                 ),
                 "target": lambda: self.rail_apps,
                 "prepare": _ensure_picker,
+            },
+            {
+                "title": "Closed Captions (CC)",
+                "description": (
+                    "Show live captions as a clean floating subtitle bar on your main screen while "
+                    "you watch videos or play games."
+                ),
+                "target": lambda: self.rail_cc,
             },
             {
                 "title": "Languages",
@@ -1702,11 +1783,18 @@ class PravdaWindow(QWidget):
         if any(k in changes for k in self.STYLE_KEYS):
             self._apply_style()
 
+        if "cc_enabled" in changes:
+            enabled = bool(changes["cc_enabled"])
+            self.rail_cc.setChecked(enabled)
+            if hasattr(self, "caption_overlay"):
+                self.caption_overlay.set_enabled(enabled)
         if allow_restart and any(k in changes for k in self.RESTART_KEYS) and (
             self.transcriber_thread is not None or self._restart_thread is not None
         ):
-            listening = self.capture_thread is not None
-            self._restart_transcriber_async(listening=listening)
+            engine_keys = [k for k in self.RESTART_KEYS if k != "ui_scale"]
+            if any(k in changes for k in engine_keys):
+                listening = self.capture_thread is not None
+                self._restart_transcriber_async(listening=listening)
 
     def _apply_snap_zone(self, zone: str, avail_rect: QRect, saved_normal: QRect = None):
         if zone == "max":
@@ -1899,6 +1987,8 @@ class PravdaWindow(QWidget):
 
     def closeEvent(self, event):
         self._clear_resize_cursor()
+        if hasattr(self, "caption_overlay"):
+            self.caption_overlay.close()
         if hasattr(self, "header") and hasattr(self.header, "hide_snap_preview"):
             self.header.hide_snap_preview()
             if hasattr(self.header, "_preview"):
@@ -1918,6 +2008,55 @@ class PravdaWindow(QWidget):
         self.speaker.shutdown()
         save_settings(self.settings)
         super().closeEvent(event)
+
+    def _restart_application(self):
+        if getattr(self, "_restarting", False):
+            return
+        self._restarting = True
+        self._save_timer.stop()
+        save_settings(self.settings)
+        self._stop_capture()
+        self._stop_transcriber()
+        for handle in self._hotkey_handles:
+            try:
+                keyboard.remove_hotkey(handle)
+            except Exception:
+                pass
+        self._hotkey_handles = []
+        self.speaker.shutdown()
+        if hasattr(self, "caption_overlay"):
+            self.caption_overlay.close()
+        self.hide()
+
+        cmd = build_relaunch_command(
+            frozen=IS_FROZEN,
+            executable=sys.executable,
+            script_path=os.path.abspath(__file__),
+            argv=sys.argv[1:],
+        )
+        env = build_relaunch_env(os.environ)
+        cwd = os.path.dirname(cmd[0]) if IS_FROZEN else APP_DIR
+        logger.info("Relaunching Pravda Translations: %s (cwd=%s)", cmd, cwd)
+        try:
+            subprocess.Popen(
+                cmd,
+                env=env,
+                cwd=cwd,
+                close_fds=True,
+                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0,
+            )
+        except Exception as e:
+            logger.exception("Failed to relaunch app: %s", e)
+            self._restarting = False
+            self.show()
+            if hasattr(self, "toast"):
+                self.toast.show_message("Restart failed — please reopen manually", hold_ms=3000, show_check=False)
+            return
+
+        self.close()
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.quit()
 
 
 class PravdaSplashScreen(QWidget):
@@ -1972,6 +2111,18 @@ class PravdaSplashScreen(QWidget):
 def main():
     setup_logging(DATA_DIR)
     install_crash_logger(DATA_DIR)
+
+    # Load settings BEFORE QApplication starts so QT_SCALE_FACTOR takes effect cleanly.
+    boot_settings = load_settings()
+    if "--reset-scale" in sys.argv:
+        boot_settings["ui_scale"] = 1.0
+        save_settings(boot_settings)
+    scale = clamp_ui_scale(boot_settings.get("ui_scale", 1.0))
+    if abs(scale - 1.0) > 1e-3:
+        os.environ["QT_SCALE_FACTOR"] = f"{scale:.2f}"
+    else:
+        os.environ.pop("QT_SCALE_FACTOR", None)
+
     try:
         # Own taskbar identity so Windows shows the Pravda icon instead of Python's
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Pravda.Translations.App")
@@ -1982,6 +2133,7 @@ def main():
     if os.path.exists(icon_path):
         app.setWindowIcon(QIcon(icon_path))
     app.setApplicationName("Pravda Translations")
+    app.setApplicationVersion(APP_VERSION)
 
     gif_path = os.path.join(BUNDLE_DIR, "assets", "Pravda loading screen.gif")
     splash = PravdaSplashScreen(gif_path, size=420)
@@ -2002,6 +2154,7 @@ def main():
         handed_off["done"] = True
         window.show()
         splash.stop_and_close()
+        window.restore_cc_state()
         if not window.settings.get("has_seen_tutorial", False):
             QTimer.singleShot(350, window._launch_tutorial)
 

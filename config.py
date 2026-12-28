@@ -4,12 +4,77 @@ config.py - Settings persistence, theme presets and defaults for Pravda Translat
 
 import os
 import sys
+import math
 import copy
 import json
 import shutil
 import logging
 
 logger = logging.getLogger(__name__)
+
+APP_VERSION = "2.2.0"
+GITHUB_REPO = "progamer132/pravda-translations"
+RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
+
+UI_SCALE_MIN = 0.75
+UI_SCALE_MAX = 1.50
+UI_SCALE_STEP = 0.05
+
+CC_WIDTH_MIN = 360
+CC_WIDTH_MAX = 1400
+CC_WIDTH_DEFAULT = 760
+CC_HEIGHT_MIN = 56
+CC_HEIGHT_MAX = 240
+CC_HEIGHT_DEFAULT = 96
+CC_FONT_MIN = 14
+CC_FONT_MAX = 38
+CC_FONT_DEFAULT = 22
+
+
+def clamp_cc_font_size(value) -> int:
+    """Clamps CC overlay font size to [14, 38] px; invalid inputs return 22."""
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return CC_FONT_DEFAULT
+    if not math.isfinite(num):
+        return CC_FONT_DEFAULT
+    return int(max(CC_FONT_MIN, min(CC_FONT_MAX, round(num))))
+
+
+def clamp_cc_width(value) -> int:
+    """Clamps CC overlay width to [360, 1400] px; invalid inputs return 760."""
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return CC_WIDTH_DEFAULT
+    if not math.isfinite(num):
+        return CC_WIDTH_DEFAULT
+    return int(max(CC_WIDTH_MIN, min(CC_WIDTH_MAX, round(num))))
+
+
+def clamp_cc_height(value) -> int:
+    """Clamps CC overlay height to [56, 240] px; invalid inputs return 96."""
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return CC_HEIGHT_DEFAULT
+    if not math.isfinite(num):
+        return CC_HEIGHT_DEFAULT
+    return int(max(CC_HEIGHT_MIN, min(CC_HEIGHT_MAX, round(num))))
+
+
+def clamp_ui_scale(value) -> float:
+    """Clamps UI scale to [0.75, 1.50] in 0.05 steps; invalid inputs return 1.0."""
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(num):
+        return 1.0
+    clamped = max(UI_SCALE_MIN, min(UI_SCALE_MAX, num))
+    snapped = round(clamped / UI_SCALE_STEP) * UI_SCALE_STEP
+    return round(snapped, 2)
 
 IS_FROZEN = bool(getattr(sys, "frozen", False))
 # APP_DIR: folder containing the .exe (or script)
@@ -138,7 +203,15 @@ DEFAULT_SETTINGS = {
     **THEMES["Pravda"],
     "font_family": "Segoe UI Variable Text, Segoe UI",
     "font_size": 15,
+    "ui_scale": 1.0,
     "opacity": 0.96,
+    # Closed Caption (CC) floating overlay on primary display
+    "cc_enabled": False,
+    "cc_position": "bottom",
+    "cc_show_original": False,
+    "cc_font_size": 22,
+    "cc_width": 760,
+    "cc_height": 96,
     # "auto" = large-v3-turbo on a CUDA GPU, small on CPU-only machines
     "whisper_model": "auto",
     "beam_size": 2,
@@ -160,6 +233,7 @@ DEFAULT_SETTINGS = {
     "split_ratio": 0.5,
     "always_on_top": False,
     "has_seen_tutorial": False,
+    "has_seen_settings_tutorial": False,
     # Global hotkeys (keyboard-library syntax). Empty string = disabled.
     "hotkeys": {
         "toggle_click_through": "ctrl+shift+l",

@@ -31,6 +31,7 @@ hiddenimports = [
     "transcriber",
     "translators",
     "tts",
+    "updater",
     "ui_components",
     "comtypes.stream",
     "comtypes.client._code_cache",
